@@ -1,3 +1,5 @@
+<img src="docs/images/logo.svg" alt="" width="72" height="72">
+
 # ToolLoom
 
 A small, hackable coding-agent harness, in the spirit of Claude Code and Codex, built

@@ -62,7 +62,8 @@ const SHAPES = {
   bell: P("M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.94 1.94 0 0 0 3.4 0"),
   power: P("M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04"),
   link: P("M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"),
-  logo: `<g stroke-width="2"><path d="M6 3V6.5M6 9.5V21M12 3V14.5M12 17.5V21M18 3V6.5M18 9.5V21"/><path d="M3 8H10.5M13.5 8H21M3 16H4.5M7.5 16H16.5M19.5 16H21" stroke-width="2.6"/></g>`,
+  // One thread (Python) woven over and under two warp threads (skills). Butt caps keep the gaps exact.
+  logo: `<g stroke-linecap="butt"><path d="M9.5 0.5V3.5M9.5 7.5V16.5M9.5 20.5V23.5M14.5 0.5V10M14.5 14V23.5" stroke="var(--logo-warp, currentColor)" stroke-width="2"/><path d="M3 5.5H12.75M16.25 5.5H17.5A3.25 3.25 0 0 1 17.5 12H11.25M7.75 12H6.5A3.25 3.25 0 0 0 6.5 18.5H12.75M16.25 18.5H21" stroke="currentColor" stroke-width="2.5"/></g>`,
 };
 
 export function icon(name, size = 16, cls = "") {

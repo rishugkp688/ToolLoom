@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>ToolLoom</title>
+  <rect width="24" height="24" rx="5.5" fill="#1a1d27"/>
+  <g transform="translate(2.4 2.4) scale(0.8)" fill="none" stroke-linecap="butt">
+    <path d="M9.5 0.5V3.05M9.5 7.95V16.05M9.5 20.95V23.5M14.5 0.5V9.55M14.5 14.45V23.5" stroke="#7f879a" stroke-width="2.6"/>
+    <path d="M3 5.5H12.35M16.65 5.5H17.5A3.25 3.25 0 0 1 17.5 12H11.65M7.35 12H6.5A3.25 3.25 0 0 0 6.5 18.5H12.35M16.65 18.5H21" stroke="#8c97ff" stroke-width="3.2"/>
+  </g>
+</svg>

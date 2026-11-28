@@ -101,7 +101,7 @@ button.chip:hover { color: var(--fg); background: var(--raise-2); }
 .no-sidebar .sidebar { border-right: 0; }
 .sb-head { display: flex; align-items: center; justify-content: space-between; height: 48px; padding: 0 8px 0 14px; flex-shrink: 0; }
 .brand { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
-.logo { color: var(--accent-text); display: inline-flex; }
+.logo { color: var(--accent-text); --logo-warp: var(--fg-3); display: inline-flex; }
 .wordmark { font: 500 14px/1 var(--mono); letter-spacing: -.01em; }
 .sb-head-actions { display: flex; gap: 2px; }
 .sb-new { display: flex; align-items: center; gap: 8px; margin: 2px 8px 6px; padding: 7px 8px; border-radius: var(--r-2); font-size: 13.5px; font-weight: 500; color: var(--fg); }
