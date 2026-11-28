@@ -1,0 +1,280 @@
+# Architecture
+
+ToolLoom's backbone is skills and Python: the agent works through a persistent Python
+kernel and through skills, and MCP servers cover the rest. This page explains the
+machinery underneath; [Skills and Python](skills-and-python.md) covers what the agent
+can do with it.
+
+The code is four packages stacked on top of each other. Each one only talks to the
+layer below it, and the boundaries are enforced by convention and review (see the
+design rules in [AGENTS.md](../AGENTS.md)).
+
+```mermaid
+flowchart TB
+    subgraph interfaces["interfaces/"]
+        CLI["cli.py<br/>terminal REPL"]
+        WEB["web/server.py<br/>FastAPI + vanilla JS"]
+    end
+    subgraph core["core/"]
+        RT["runtime.py<br/>wires everything per session"]
+        AG["agent.py<br/>the loop"]
+        CTX["context.py<br/>spill · prune · compact"]
+        SES["session.py<br/>append-only JSONL"]
+        PR["prompt.py<br/>system prompt"]
+    end
+    subgraph tools["tools/"]
+        HUB["hub.py<br/>MCP client sessions"]
+        BI["builtin.py<br/>workspace MCP server"]
+        K["kernel.py<br/>persistent Python<br/>skills · show() · mcp"]
+        EXT["external MCP servers<br/>stdio · HTTP · SSE"]
+    end
+    subgraph llm["llm/"]
+        GW["gateway.py<br/>provider:model routing"]
+        OA["openai.py"]
+        AN["anthropic.py"]
+    end
+    CLI --> RT
+    WEB --> RT
+    RT --> AG
+    AG --> CTX
+    AG --> SES
+    AG --> PR
+    AG --> HUB
+    AG --> GW
+    HUB --> BI
+    HUB --> EXT
+    BI --> K
+    K -. "mcp.server.tool() calls" .-> HUB
+    GW --> OA
+    GW --> AN
+```
+
+| Package | Knows about | Never imports |
+| --- | --- | --- |
+| `llm/` | HTTP, provider wire formats | `core`, `tools`, `interfaces` |
+| `tools/` | MCP, the Python kernel | `core`, `interfaces` |
+| `core/` | `llm` types, `tools` hub, sessions | `interfaces` |
+| `interfaces/` | `core.Runtime` and the event stream | wire formats |
+
+OpenAI and Anthropic JSON shapes appear only in `llm/openai.py` and
+`llm/anthropic.py`. Everything above the gateway speaks the neutral types in
+`llm/types.py`: `Message`, `Image`, `ToolCall`, `ToolSpec`, `Usage` and the stream
+events `TextDelta`, `ReasoningDelta`, `ToolCallDelta` and `Completion`. User and tool
+messages can carry `images`, each a media type plus base64 data.
+
+## What happens during a turn
+
+`Agent.run(text)` in `core/agent.py` is an async generator. It appends the user
+message to the session, then loops up to `max_steps` times:
+
+```mermaid
+sequenceDiagram
+    participant I as Interface
+    participant A as Agent
+    participant C as ContextManager
+    participant G as Gateway
+    participant H as ToolHub
+    participant S as MCP server
+    I->>A: run("fix the tests")
+    loop each step
+        A->>A: deliver queued steering messages
+        A->>C: prune / compact if near the limit
+        A->>G: stream(system, view, tool specs)
+        G-->>A: text, reasoning and tool-call deltas
+        G-->>A: Completion (message, usage, stop reason)
+        alt no tool calls
+            A-->>I: done
+        else tool calls
+            loop each call, in order
+                A->>H: call(name, arguments)
+                H->>S: MCP call_tool
+                S-->>H: result
+                H-->>A: text + is_error
+                A->>C: spill if too large
+            end
+        end
+    end
+```
+
+Details worth knowing:
+
+- **Every tool call gets exactly one recorded result.** If the user interrupts while
+  tools are pending, each pending call is recorded with an explicit
+  `[interrupted by the user]` error. If the process dies mid-call, loading the
+  session adds `[interrupted: no result was recorded]` results, so the transcript
+  stays valid for every provider.
+- **Steering.** `Agent.steer(text)` queues a user message. It's delivered at the
+  start of the next step, never in the middle of tool calls.
+- **Output limit.** If a reply is cut off by the output token limit, the agent asks
+  the model to continue, up to `auto_continue` times (default 2).
+- **Context overflow.** If the provider rejects the request as too long, the agent
+  compacts once and retries.
+- **Approval.** `Agent.approve` is an optional async hook that returns `True` to run
+  a call. The core never asks for confirmation itself; the CLI's `--confirm` flag is
+  one implementation of this hook.
+- **Titles.** On the first turn, a short title is generated in parallel with the
+  reply and saved to the session when the turn ends.
+
+## The event stream
+
+The agent yields plain dicts. They are the entire contract between the core and an
+interface; the web server forwards them as Server-Sent Events unchanged.
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `user` | `content`, `images`, `steered?` | A user message entered the transcript |
+| `text_delta` | `text` | Streamed reply text |
+| `reasoning_delta` | `text` | Streamed reasoning, for models that expose it |
+| `tool_call_delta` | `id`, `name` | The model started writing a tool call |
+| `assistant` | `message`, `context_tokens`, `context_window` | A complete assistant message |
+| `tool_start` | `id`, `name`, `arguments` | A tool call is about to run |
+| `tool_result` | `id`, `name`, `content`, `images`, `is_error`, `duration_ms` | Its result; `images` are `{"media_type", "data"}` dicts |
+| `compaction` | `summary`, `auto` | Older history was summarised |
+| `notice` | `text` | Something the user should know, such as pruning |
+| `error` | `message` | The turn failed |
+| `title` | `title` | The session got an AI title |
+| `done` | `stop_reason` | The turn ended: `end_turn`, `max_steps`, `error`, `interrupted`… |
+
+A minimal interface:
+
+```python
+from toolloom.config import load_config
+from toolloom.core.runtime import Runtime
+
+runtime = Runtime(load_config())
+live = await runtime.open(workspace="/path/to/project")
+async for event in live.run("explain this repo"):
+    if event["type"] == "text_delta":
+        print(event["text"], end="")
+await runtime.aclose()
+```
+
+## Runtime and sessions
+
+`core/runtime.py` is the only module interfaces talk to. `Runtime.open()` returns an
+`AgentSession` that bundles:
+
+- the session transcript,
+- its **own** Python kernel and built-in workspace MCP server (connected over an
+  in-memory MCP transport),
+- a `ToolHub` with the external MCP servers attached. External servers are started
+  once and **shared** by every session, keyed by their configuration,
+- an `Agent` wired to the gateway and to a system prompt that is rebuilt on every
+  step, so new skills, toolbox modules and installed programs show up immediately.
+
+Sessions live in `~/.toolloom/sessions/` as append-only JSONL, one entry per line:
+
+```json
+{"type": "message", "ts": 1795884730.7, "message": {"role": "user", "content": "..."}}
+{"type": "compaction", "ts": 1795884790.1, "summary": "## Goal ...", "first_kept": 42}
+{"type": "prune", "ts": 1795884795.3, "indices": [3, 7, 9]}
+```
+
+Nothing is ever rewritten. Compaction and pruning are recorded as entries that
+change what the model sees, while the full history stays in the file. A sidecar
+`<id>.meta.json` holds the title, workspace, model and timestamps for fast listing.
+
+## Context management
+
+`core/context.py` keeps long sessions inside the model's window in three layers,
+cheapest first:
+
+1. **Spill.** A tool output over `max_tool_output_chars` (30,000) is saved to
+   `.toolloom/outputs/` in the workspace. The transcript keeps its head and tail plus
+   the file path, so the model can page through the rest with `read`.
+2. **Prune.** Past `prune_at` (55%) of the window, old tool outputs outside the most
+   recent ~40k tokens are replaced by a one-line stub. Pruning is recorded in the
+   session, so the prompt prefix stays stable and cacheable.
+3. **Compact.** Past `compact_at` (80%), everything before the recent tail (25% of
+   the window) is summarised by the model into a hand-off note with fixed sections:
+   goal, progress, files, key facts, open issues and next steps.
+
+Token counts are estimated at about four characters per token plus about 1,600 tokens
+per image, then continuously corrected using the prompt token counts the provider
+actually reports. Pruning a tool result also drops its images from what the model
+sees; the transcript keeps them.
+
+## Tools and Code Mode
+
+`tools/hub.py` holds one MCP `ClientSession` per server and exposes each server in
+one of two modes:
+
+- **direct**: the server's tools are sent to the model as function-calling tools.
+  The built-in workspace server is direct with unprefixed names (`read`, `write`,
+  `edit`, `python`). Other direct servers are named `server__tool`.
+- **code** (the default for external servers): the tools are not sent to the model.
+  They become `mcp.<server>.<tool>(**kwargs)` functions in the kernel, and
+  Python-style signatures for them are written into the system prompt.
+
+A Code Mode call travels from the kernel back through the host:
+
+```mermaid
+sequenceDiagram
+    participant M as Model
+    participant B as python tool
+    participant K as Kernel process
+    participant H as ToolHub
+    participant X as External MCP server
+    M->>B: python("issues = mcp.github.list_issues(...)")
+    B->>K: exec
+    K->>H: call github.list_issues (over the kernel pipe)
+    H->>X: MCP call_tool
+    X-->>H: result
+    H-->>K: parsed value
+    K-->>B: printed output only
+    B-->>M: tool result
+```
+
+## Images
+
+Images enter in four places and leave through the provider adapters:
+
+- `read` on an image file returns MCP image content (`tools/builtin.py`).
+- `show()` in the kernel collects images during a cell; the kernel sends them back in
+  its `done` message and the `python` tool returns them as MCP image content.
+- MCP servers return image content directly. `ToolHub` turns it into `Image` objects
+  on the tool result, and in Code Mode passes it to Python as
+  `{"result": ..., "images": [...]}`.
+- Interfaces pass images to `run(text, images)` or `steer(text, images)`.
+
+The adapters translate them. Anthropic accepts images inside `tool_result` blocks.
+Chat Completions doesn't, so `llm/openai.py` sends a tool batch's images in a user
+message right after the tool results. Images over 3.75 MB, or in formats other than
+PNG, JPEG, GIF and WebP, are refused with an error telling the model to downscale or
+convert them.
+
+## The Python kernel
+
+`tools/kernel.py` (host side) starts `tools/_kernel_child.py` as a child process in
+its own process group, and they exchange newline-delimited JSON over its original
+stdin and stdout. User code never sees those pipes: file descriptors 1 and 2 point
+at a per-cell capture file, so `print` and subprocess output are both captured.
+
+- State persists between cells. The last expression of a cell is echoed, as in a
+  notebook, and top-level `await` works.
+- Helpers in the namespace: `sh()`, `bg()`/`jobs()`, `skills()`, `skill()`,
+  `save_skill()`, `show()`, `mcp`, `ToolError` and `ROOT`. The runtime passes the
+  skill folders in `TOOLLOOM_SKILL_DIRS`, so `skills()` finds the same skills as the
+  system prompt.
+- `_kernel_child.py` imports only the standard library, because it may run under a
+  different interpreter than ToolLoom (the `python` setting).
+- `.toolloom/tools/` (project) and `~/.toolloom/tools/` (global) are on `sys.path`,
+  so saved helper modules are importable.
+- A timeout kills the kernel (its state is lost and the result says so). Interrupting
+  a turn sends SIGINT first to keep the state, and kills the kernel only if it
+  doesn't stop.
+
+## The web server
+
+`interfaces/web/server.py` is a FastAPI app around the same `Runtime`. A turn runs as
+a background task that records events in a per-session buffer, and
+`GET /api/sessions/{id}/stream?after=N` replays and follows that buffer as SSE. That
+is why a run keeps going when you close the tab, and why reconnecting picks up where
+you left off. Posting a message while a run is active steers it instead of starting
+a new one. The frontend in `static/` is plain ES modules with no build step.
+
+## Tests
+
+`tests/` runs offline. `llm/fake.py`'s `FakeProvider` replays scripted replies,
+while the MCP sessions (in-memory) and the Python kernel are real. Provider adapters
+are tested against recorded wire payloads through a mocked HTTP transport.

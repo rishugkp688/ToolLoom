@@ -1,0 +1,95 @@
+# Extending ToolLoom
+
+Most new capabilities shouldn't need a code change. Reach for them in this order:
+
+1. **A skill or a toolbox module.** Instructions and scripts for a kind of task, or a
+   Python helper the agent imports. See [Skills and Python](skills-and-python.md).
+2. **An MCP server.** An existing integration, used from Python through Code Mode.
+3. **A code change.** A new LLM provider or a new interface, described below. New
+   built-in tools are off the table by design; make the kernel more capable instead.
+
+## Adding an MCP server
+
+Add it to `mcpServers` in `config.json` (see
+[configuration](configuration.md#mcp-servers)) or from the web UI's Settings. In the
+default Code Mode its tools become `mcp.<server>.<tool>()` functions in the kernel; see
+[MCP servers, through Python](skills-and-python.md#mcp-servers-through-python).
+
+## Adding an LLM provider
+
+If the backend speaks the OpenAI or Anthropic format, no code is needed: add a
+`providers` entry. For a different wire format, write an adapter in `toolloom/llm/`:
+
+1. Subclass `HttpProvider` (`llm/base.py`) to get retrying SSE requests and API-key
+   redaction in error messages.
+2. Implement `stream(model=, system=, messages=, tools=, max_tokens=)`. Translate the
+   neutral `Message` and `ToolSpec` types to the wire format, including the `images`
+   on user and tool messages (see how `llm/openai.py` and `llm/anthropic.py` do it),
+   then yield
+   `TextDelta`, `ReasoningDelta` and `ToolCallDelta` while streaming, and finish with
+   exactly one `Completion` holding the full message, `Usage` and stop reason.
+3. Implement `list_models()` returning `ModelInfo` entries; include
+   `context_window` when the API reports it.
+4. Raise `ProviderError` for failures, with `status` set for HTTP errors, so
+   context-overflow detection and retries work.
+5. Register the class in `PROVIDER_TYPES` in `llm/gateway.py`.
+
+Keep all wire-format code inside your adapter: nothing above the gateway should know
+it exists. Test it the way `tests/test_providers.py` does, against recorded payloads
+through a mocked HTTP transport.
+
+## Adding an interface
+
+An interface consumes `Runtime` and the [event stream](architecture.md#the-event-stream)
+and nothing else. A Slack bot, a TUI or an editor extension follows the same shape:
+
+```python
+import asyncio
+
+from toolloom.config import load_config
+from toolloom.core.runtime import Runtime
+
+
+async def main() -> None:
+    runtime = Runtime(load_config())
+    try:
+        live = await runtime.open(workspace="/path/to/project")
+        async for event in live.run("summarise the open TODOs"):
+            match event["type"]:
+                case "text_delta":
+                    print(event["text"], end="", flush=True)
+                case "tool_start":
+                    print(f"\n[{event['name']}]")
+                case "error":
+                    print(f"\nerror: {event['message']}")
+    finally:
+        await runtime.aclose()
+
+
+asyncio.run(main())
+```
+
+Useful methods on the `AgentSession` that `open()` returns: `run(text, images=None)`,
+`agent.steer(text, images=None)`, `agent.compact(focus)`, `set_model(model)`, `info()` and
+`kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls. Resume a
+session with `runtime.open(session_id)`.
+
+Images are `toolloom.llm.types.Image` objects; `Image.from_file(path)` loads one for
+`run()`. Events carry images as `{"media_type", "data"}` dicts with base64 data.
+
+If your interface needs something that isn't in the events, add it to the core, not
+to the interface.
+
+## Using ToolLoom's tools from another agent
+
+The built-in server is a plain MCP server. Any MCP client, such as Claude Desktop,
+Claude Code or another harness, can use the persistent Python kernel and file tools:
+
+```bash
+toolloom mcp-server -C /path/to/project     # stdio
+```
+
+```json
+{"mcpServers": {"toolloom": {"command": "toolloom",
+                             "args": ["mcp-server", "-C", "/path/to/project"]}}}
+```

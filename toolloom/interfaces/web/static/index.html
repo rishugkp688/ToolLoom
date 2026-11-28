@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>ToolLoom</title>
+  <link rel="icon" href="/static/favicon.svg">
+  <script>
+    // Apply the theme before first paint (no flash).
+    try {
+      const p = JSON.parse(localStorage.getItem("toolloom.prefs") || "{}");
+      const t = p.theme && p.theme !== "system" ? p.theme
+        : (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      document.documentElement.dataset.theme = t;
+      if (p.sidebar === false) document.documentElement.classList.add("no-sidebar");
+      document.documentElement.style.setProperty("--thread-w", { normal: "820px", wide: "1080px", full: "100%" }[p.width || "wide"]);
+    } catch (_) { document.documentElement.dataset.theme = "dark"; }
+  </script>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" class="sidebar">
+      <div class="sb-head">
+        <div class="brand"><span class="logo"></span><span class="wordmark">toolloom</span></div>
+        <div class="sb-head-actions">
+          <button class="icon-btn" id="open-palette" title="Search and commands (Ctrl K)"></button>
+          <button class="icon-btn" id="sb-collapse" title="Hide sidebar (Ctrl B)"></button>
+        </div>
+      </div>
+      <button class="sb-new" id="new-session"></button>
+      <input id="session-filter" class="sb-filter" placeholder="Filter" spellcheck="false">
+      <nav id="sessions" class="sessions"></nav>
+      <div class="sb-foot">
+        <button class="sb-foot-btn" id="open-settings"></button>
+        <button class="icon-btn" id="theme-toggle" title="Toggle theme"></button>
+      </div>
+    </aside>
+    <div class="sb-scrim" id="sb-scrim"></div>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="tb-left">
+          <button class="icon-btn" id="sb-open" title="Show sidebar (Ctrl+B)"></button>
+          <nav class="tb-crumb">
+            <button class="crumb-project" id="tb-workspace"></button>
+            <span class="crumb-sep">/</span>
+            <div class="tb-title" id="tb-title" title="Rename">New session</div>
+          </nav>
+          <span class="tb-branch" id="tb-branch" hidden></span>
+        </div>
+        <div class="tb-right">
+          <button class="ctx-btn" id="ctx-btn" title="Context window"></button>
+          <button class="icon-btn" id="panel-toggle" title="Toggle inspector (Ctrl+J)"></button>
+          <button class="icon-btn" id="tb-more" title="More"></button>
+        </div>
+      </header>
+
+      <div class="scroller" id="scroller">
+        <div class="thread" id="thread"></div>
+      </div>
+      <button class="jump" id="jump" hidden title="Jump to latest"></button>
+
+      <div class="composer-wrap">
+        <div class="composer" id="composer">
+          <div class="suggest" id="suggest" hidden></div>
+          <div class="attachments" id="attachments" hidden></div>
+          <textarea id="input" rows="1" spellcheck="true"
+            placeholder="Ask anything, @ to mention files, / for commands"></textarea>
+          <div class="composer-bar">
+            <div class="cb-left">
+              <button class="icon-btn" id="attach" title="Attach files"></button>
+              <button class="model-pill" id="model-pill" title="Model"></button>
+            </div>
+            <div class="cb-right">
+              <span class="hint" id="composer-hint"></span>
+              <button class="send" id="send" title="Send"></button>
+            </div>
+          </div>
+          <input type="file" id="file-input" multiple hidden>
+        </div>
+        <div class="composer-foot" id="composer-foot"></div>
+      </div>
+    </main>
+
+    <aside id="panel" class="panel">
+      <div class="panel-tabs" id="panel-tabs"></div>
+      <div class="panel-body" id="panel-body"></div>
+    </aside>
+  </div>
+
+  <div id="toasts" class="toasts"></div>
+  <div id="drop" class="drop" hidden><div>Drop files to attach</div></div>
+
+  <script src="/static/vendor/markdown-it.min.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

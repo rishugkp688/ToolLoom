@@ -1,0 +1,320 @@
+"""Runtime: wires config → gateway, MCP servers, kernel, sessions → agents.
+
+Interfaces (CLI, web, anything else) only talk to this module.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from ..config import Config, _read_json
+from ..llm.gateway import Gateway, build_provider
+from ..tools.builtin import create_server
+from ..tools.hub import Connection, ServerSpec, ToolHub
+from ..tools.kernel import Kernel
+from .agent import Agent, Approver
+from .prompt import (
+    build_system_prompt,
+    discover_skills,
+    discover_toolbox,
+    skill_dirs,
+    toolbox_dirs,
+)
+from .session import Session, SessionStore
+
+log = logging.getLogger("toolloom")
+
+
+def build_gateway(config: Config) -> Gateway:
+    providers = {}
+    for name, spec in config.providers.items():
+        try:
+            providers[name] = build_provider(name, spec)
+        except (KeyError, ValueError) as exc:
+            log.warning("skipping provider %s: %s", name, exc)
+    return Gateway(
+        providers,
+        default_provider=config.default_provider,
+        default_model=config.model,
+        context_windows=config.context_windows,
+    )
+
+
+class AgentSession:
+    """A live session: transcript + its own kernel + tool hub + agent."""
+
+    def __init__(
+        self, runtime: Runtime, session: Session, hub: ToolHub, kernel: Kernel, model: str | None
+    ):
+        self.runtime = runtime
+        self.session = session
+        self.hub = hub
+        self.kernel = kernel
+        self.agent = Agent(
+            session=session,
+            gateway=runtime.gateway,
+            hub=hub,
+            system_prompt=self.system_prompt,
+            model=model,
+            config=runtime.config.agent,
+            context=runtime.config.context,
+        )
+        self.task: asyncio.Task | None = None
+
+    @property
+    def id(self) -> str:
+        return self.session.id
+
+    @property
+    def workspace(self) -> Path:
+        return self.session.workspace
+
+    def skills(self):
+        return discover_skills(skill_dirs(self.workspace, self.runtime.config.home))
+
+    def toolbox(self):
+        return discover_toolbox(toolbox_dirs(self.workspace, self.runtime.config.home))
+
+    def system_prompt(self) -> str:
+        return build_system_prompt(
+            workspace=self.workspace,
+            home=self.runtime.config.home,
+            tool_guidance=self.hub.instructions(),
+            code_api=self.hub.code_api_doc(),
+            skills=self.skills(),
+            toolbox=self.toolbox(),
+            extra=self.runtime.config.system_prompt_extra,
+            base=self.runtime.base_prompt(),
+        )
+
+    def set_model(self, model: str) -> None:
+        self.agent.model = model
+        self.session.update_meta(model=model)
+
+    def run(self, text: str, images=None):
+        return self.agent.run(text, images)
+
+    def info(self) -> dict[str, Any]:
+        return {
+            **self.session.meta,
+            "model": self.agent.model,
+            "running": self.task is not None and not self.task.done(),
+            "servers": self.hub.summary(),
+            "skills": [
+                {"name": s.name, "description": s.description, "path": str(s.path)}
+                for s in self.skills()
+            ],
+            "toolbox": [{"name": n, "doc": d, "path": str(p)} for n, d, p in self.toolbox()],
+            "compacted": self.session.compaction is not None,
+        }
+
+    async def close(self) -> None:
+        if self.task and not self.task.done():
+            self.task.cancel()
+        await self.hub.close()
+        await self.kernel.close()
+
+
+class Runtime:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        gateway: Gateway | None = None,
+        extra_servers: list[ServerSpec] | None = None,
+    ) -> None:
+        self.config = config
+        self.gateway = gateway or build_gateway(config)
+        self.store = SessionStore(config.sessions_dir)
+        self.extra_servers = list(extra_servers or [])
+        self.live: dict[str, AgentSession] = {}
+        self._pool: dict[str, Connection] = {}
+        self._pool_lock = asyncio.Lock()
+
+    def _server_specs(self, workspace: Path) -> list[ServerSpec]:
+        raw = dict(self.config.mcp_servers)
+        local = _read_json(workspace / ".toolloom" / "config.json")
+        raw.update(local.get("mcpServers", {}))
+        specs = [ServerSpec.from_config(n, v) for n, v in raw.items() if not v.get("disabled")]
+        return specs + self.extra_servers
+
+    async def _shared(self, spec: ServerSpec) -> Connection:
+        """External servers are started once and shared by every session."""
+        key = (
+            spec.name
+            + ":"
+            + (
+                str(id(spec.instance))
+                if spec.instance is not None
+                else json.dumps(
+                    {k: getattr(spec, k) for k in ("command", "args", "env", "cwd", "url", "mode")},
+                    sort_keys=True,
+                )
+            )
+        )
+        async with self._pool_lock:
+            conn = self._pool.get(key)
+            if conn is None:
+                conn = Connection(spec)
+                try:
+                    await conn.start()
+                except ConnectionError as exc:
+                    log.warning("%s", exc)
+                self._pool[key] = conn
+            return conn
+
+    async def open(
+        self,
+        session_id: str | None = None,
+        *,
+        workspace: Path | str | None = None,
+        model: str | None = None,
+        approve: Approver | None = None,
+    ) -> AgentSession:
+        if session_id and session_id in self.live:
+            return self.live[session_id]
+        if session_id:
+            session = self.store.load(session_id)
+        else:
+            session = self.store.create(
+                Path(workspace or Path.cwd()), model or self.gateway.default_model
+            )
+        ws = session.workspace
+        ws.mkdir(parents=True, exist_ok=True)
+
+        hub = ToolHub()
+        kernel = Kernel(
+            ws,
+            python=self.config.python,
+            call_tool=hub.call_code,
+            tool_index=hub.code_index,
+            extra_paths=toolbox_dirs(ws, self.config.home),
+            env={
+                "TOOLLOOM_HOME": str(self.config.home),
+                "TOOLLOOM_SKILL_DIRS": json.dumps(
+                    [str(d) for d in skill_dirs(ws, self.config.home)]
+                ),
+            },
+        )
+        await hub.add(
+            ServerSpec(
+                name="workspace",
+                mode="direct",
+                prefix=False,
+                timeout=0,
+                instance=create_server(ws, kernel),
+            )
+        )
+        for spec in self._server_specs(ws):
+            hub.attach(await self._shared(spec))
+
+        live = AgentSession(self, session, hub, kernel, model or session.meta.get("model"))
+        live.agent.approve = approve
+        self.live[session.id] = live
+        return live
+
+    # -- system prompt override (~/.toolloom/system_prompt.md) ----------------------------
+
+    @property
+    def prompt_file(self) -> Path:
+        return self.config.home / "system_prompt.md"
+
+    def base_prompt(self) -> str | None:
+        try:
+            text = self.prompt_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        return text or None
+
+    def set_base_prompt(self, text: str | None) -> None:
+        if text and text.strip():
+            self.prompt_file.parent.mkdir(parents=True, exist_ok=True)
+            self.prompt_file.write_text(text.strip() + "\n", encoding="utf-8")
+        else:
+            self.prompt_file.unlink(missing_ok=True)
+
+    # -- MCP server management (persisted to ~/.toolloom/config.json) -------------------
+
+    def _config_file(self) -> Path:
+        return self.config.home / "config.json"
+
+    def _save_servers(self) -> None:
+        path = self._config_file()
+        data = _read_json(path)
+        data["mcpServers"] = self.config.mcp_servers
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def _pooled(self, name: str) -> list[tuple[str, Connection]]:
+        return [(k, c) for k, c in self._pool.items() if c.name == name]
+
+    def servers(self) -> list[dict[str, Any]]:
+        out = []
+        for name, raw in self.config.mcp_servers.items():
+            conns = [c for _, c in self._pooled(name)]
+            conn = conns[-1] if conns else None
+            out.append({
+                "name": name,
+                "config": raw,
+                "mode": raw.get("mode", "code"),
+                "disabled": bool(raw.get("disabled")),
+                "connected": bool(conn and conn.session is not None),
+                "error": conn.error if conn else None,
+                "tools": [
+                    {"name": t.name, "description": (t.description or "").strip()}
+                    for t in (conn.tools if conn else [])
+                ],
+            })
+        return out
+
+    async def _drop(self, name: str) -> None:
+        for live in self.live.values():
+            live.hub.detach(name)
+        for key, conn in self._pooled(name):
+            self._pool.pop(key, None)
+            await conn.close()
+
+    async def set_server(self, name: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Add or replace an MCP server, persist it, and hot-attach it to live sessions."""
+        ServerSpec.from_config(name, raw)  # validate field names early
+        await self._drop(name)
+        self.config.mcp_servers[name] = raw
+        self._save_servers()
+        if not raw.get("disabled"):
+            conn = await self._shared(ServerSpec.from_config(name, raw))
+            for live in self.live.values():
+                live.hub.attach(conn)
+        return next(s for s in self.servers() if s["name"] == name)
+
+    async def remove_server(self, name: str) -> None:
+        await self._drop(name)
+        self.config.mcp_servers.pop(name, None)
+        self._save_servers()
+
+    async def reconnect_server(self, name: str) -> dict[str, Any]:
+        if name not in self.config.mcp_servers:
+            raise KeyError(name)
+        return await self.set_server(name, self.config.mcp_servers[name])
+
+    async def close_session(self, session_id: str) -> None:
+        live = self.live.pop(session_id, None)
+        if live:
+            await live.close()
+            if not live.session.messages:  # don't keep sessions nobody used
+                self.store.delete(session_id)
+
+    async def delete_session(self, session_id: str) -> None:
+        await self.close_session(session_id)
+        self.store.delete(session_id)
+
+    async def aclose(self) -> None:
+        for sid in list(self.live):
+            await self.close_session(sid)
+        for conn in self._pool.values():
+            await conn.close()
+        self._pool.clear()
+        await self.gateway.aclose()

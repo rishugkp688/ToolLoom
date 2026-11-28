@@ -1,0 +1,169 @@
+"""MCP tool layer: built-in workspace server, kernel, Code Mode bridge."""
+
+from __future__ import annotations
+
+import asyncio
+
+from toolloom.tools.builtin import create_server
+from toolloom.tools.hub import ServerSpec, ToolHub
+from toolloom.tools.kernel import Kernel
+
+from .conftest import calc_server
+
+
+async def make_hub(workspace):
+    hub = ToolHub()
+    kernel = Kernel(workspace, call_tool=hub.call_code, tool_index=hub.code_index)
+    await hub.add(ServerSpec(name="workspace", mode="direct", prefix=False, timeout=0,
+                             instance=create_server(workspace, kernel)))
+    await hub.add(ServerSpec(name="calc", instance=calc_server()))
+    return hub, kernel
+
+
+async def test_only_builtin_tools_are_sent_to_the_model(workspace):
+    hub, kernel = await make_hub(workspace)
+    try:
+        assert sorted(t.name for t in hub.tool_specs()) == ["edit", "python", "read", "write"]
+        assert "mcp.calc.add(a: int, b: int)" in hub.code_api_doc()
+    finally:
+        await hub.close()
+        await kernel.close()
+
+
+async def test_read_write_edit_roundtrip(workspace):
+    hub, kernel = await make_hub(workspace)
+    try:
+        out = await hub.call("write", {"path": "pkg/a.py", "content": "x = 1\ny = 2\n"})
+        assert not out.is_error and "Created" in out.text
+        out = await hub.call("read", {"path": "pkg/a.py"})
+        assert out.text == "1\tx = 1\n2\ty = 2"
+        out = await hub.call("edit", {"path": "pkg/a.py", "old_string": "y = 2", "new_string": "y = 3"})
+        assert not out.is_error
+        assert (workspace / "pkg/a.py").read_text() == "x = 1\ny = 3\n"
+        out = await hub.call("edit", {"path": "pkg/a.py", "old_string": "nope", "new_string": "z"})
+        assert out.is_error and "not found" in out.text
+        out = await hub.call("read", {"path": "pkg"})
+        assert out.text == "a.py"
+        out = await hub.call("read", {"path": "missing.txt"})
+        assert out.is_error
+        out = await hub.call("nonexistent", {})
+        assert out.is_error and "Available tools" in out.text
+    finally:
+        await hub.close()
+        await kernel.close()
+
+
+async def test_edit_requires_unique_match(workspace):
+    hub, kernel = await make_hub(workspace)
+    try:
+        (workspace / "f.txt").write_text("a\na\n")
+        out = await hub.call("edit", {"path": "f.txt", "old_string": "a", "new_string": "b"})
+        assert out.is_error and "2 times" in out.text
+        out = await hub.call("edit", {"path": "f.txt", "old_string": "a", "new_string": "b",
+                                      "replace_all": True})
+        assert not out.is_error and (workspace / "f.txt").read_text() == "b\nb\n"
+    finally:
+        await hub.close()
+        await kernel.close()
+
+
+async def test_kernel_state_persists_and_echoes_last_expression(workspace):
+    k = Kernel(workspace)
+    try:
+        assert await k.execute("x = 20") == ("", False)
+        assert await k.execute("x + 1") == ("21\n", False)
+        out, err = await k.execute("import os\nprint(os.getcwd())")
+        assert out.strip() == str(workspace.resolve()) and not err
+        out, err = await k.execute("1/0")
+        assert err and "ZeroDivisionError" in out and "_kernel_child" not in out
+        out, err = await k.execute("r = sh('echo from-shell'); r.code")
+        assert out == "from-shell\n0\n" and not err
+        out, err = await k.execute("import subprocess; subprocess.run(['echo', 'child'])")
+        assert "child" in out
+        out, _ = await k.execute("import asyncio\nawait asyncio.sleep(0)\n'async ok'")
+        assert "'async ok'" in out
+    finally:
+        await k.close()
+
+
+async def test_kernel_timeout_restarts_with_partial_output(workspace):
+    k = Kernel(workspace)
+    try:
+        await k.execute("keep = 1")
+        out, err = await k.execute("print('before', flush=True)\nimport time\ntime.sleep(30)",
+                                   timeout=1.5)
+        assert err and "before" in out and "timed out" in out
+        out, err = await k.execute("'keep' in globals()")
+        assert out == "False\n"
+    finally:
+        await k.close()
+
+
+async def test_kernel_cancel_interrupts_but_keeps_state(workspace):
+    k = Kernel(workspace)
+    try:
+        await k.execute("keep = 41")
+        task = asyncio.create_task(k.execute("import time\ntime.sleep(30)"))
+        await asyncio.sleep(1.0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        out, _ = await k.execute("keep + 1")
+        assert out == "42\n"
+    finally:
+        await k.close()
+
+
+async def test_code_mode_calls_mcp_tools_from_python(workspace):
+    hub, kernel = await make_hub(workspace)
+    try:
+        out = await hub.call("python", {"code": "total = sum(mcp.calc.add(a=i, b=i) for i in range(4))\ntotal"})
+        assert not out.is_error and out.text.strip() == "12"
+        out = await hub.call("python", {"code": "try:\n    mcp.calc.fail(reason='boom')\n"
+                                                "except ToolError as e:\n    print('caught', e)"})
+        assert "caught" in out.text and "boom" in out.text
+        out = await hub.call("python", {"code": "mcp.calc.nope()"})
+        assert out.is_error and "Available" in out.text
+        out = await hub.call("python", {"code": "dir(mcp)"})
+        assert "calc" in out.text
+    finally:
+        await hub.close()
+        await kernel.close()
+
+
+async def test_toolbox_modules_are_importable(workspace):
+    tools = workspace / ".toolloom" / "tools"
+    tools.mkdir(parents=True)
+    (tools / "greet.py").write_text('"""Say hello."""\ndef hi(n):\n    return f"hi {n}"\n')
+    k = Kernel(workspace, extra_paths=[tools])
+    try:
+        out, err = await k.execute("import greet; greet.hi('bob')")
+        assert out == "'hi bob'\n" and not err
+    finally:
+        await k.close()
+
+
+async def test_stdio_mcp_server_connection(workspace, tmp_path):
+    script = tmp_path / "srv.py"
+    script.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "s = FastMCP('echo')\n"
+        "@s.tool()\n"
+        "def shout(text: str) -> str:\n"
+        "    '''Upper-case text.'''\n"
+        "    return text.upper()\n"
+        "s.run('stdio')\n"
+    )
+    import sys
+
+    hub = ToolHub()
+    try:
+        await hub.add(ServerSpec(name="echo", command=sys.executable, args=[str(script)],
+                                 mode="direct"))
+        assert [t.name for t in hub.tool_specs()] == ["echo__shout"]
+        out = await hub.call("echo__shout", {"text": "hey"})
+        assert out.text == "HEY"
+    finally:
+        await hub.close()

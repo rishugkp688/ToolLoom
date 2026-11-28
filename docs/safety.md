@@ -1,0 +1,61 @@
+# Safety model
+
+ToolLoom runs code as you, with your permissions, much like Claude Code in auto
+mode. It is built for a developer working on their own machine and their own
+projects. It is **not** a sandbox.
+
+## What the agent can do
+
+- Read and write any file your user account can, not only files in the workspace.
+- Run any shell command or program, including installing packages.
+- Reach the network.
+- Use every MCP server you configured, with the credentials you gave it.
+
+There are no permission toggles or approval screens by default. That's a deliberate
+design choice: the agent's job is to finish the task, and per-call prompts mostly
+train people to click "allow".
+
+## What ToolLoom protects you from
+
+These protections are always on because they cost nothing in daily use:
+
+- **The web UI only listens on `127.0.0.1`** unless you pass `--host`, and it prints
+  a warning when you do.
+- **Requests from other websites are refused.** The server checks the `Host` header
+  (blocking DNS-rebinding attacks) and the `Origin` header (blocking cross-site
+  requests), and requires `application/json` for writes. A web page you visit cannot
+  drive your agent.
+- **API keys are hidden in provider errors** before they reach the screen or the
+  transcript.
+- **Installed skills can't bring symlinks.** Installing a skill from a zip or a git
+  URL drops symlinks and refuses paths that escape the skill folder, and only
+  `https://`, `ssh://` and `git@` URLs are accepted.
+- **Skill helpers stay inside the skill.** `skill(name).read()`, `.run()` and
+  `.load()` refuse paths outside the skill's folder.
+- **Every tool call gets a recorded result**, even when interrupted, so the
+  transcript in `~/.toolloom/sessions/` is a complete record of what the agent did.
+
+## Things to keep in mind
+
+- **Projects can configure MCP servers.** A `.toolloom/config.json` in a project can
+  define `mcpServers` with commands, and those servers start when you open a session
+  in that project. Treat opening ToolLoom in a repository you cloned from someone
+  else like running its build scripts, and check `.toolloom/config.json` first.
+- **Instruction files and skills are trusted.** `AGENTS.md`, `CLAUDE.md` and skill
+  descriptions go into the system prompt, and the agent follows a skill's
+  instructions and runs its scripts. Install skills only from sources you trust, as
+  you would a package. Text in files the agent reads, web pages it fetches,
+  images it looks at or tool results can still try to steer it (prompt injection).
+- **Secrets in the environment are visible to the agent.** The kernel inherits your
+  environment, including keys loaded from `.env`. If the agent prints them, they
+  enter the transcript and are sent to the model provider.
+- **Binding to other interfaces exposes code execution.** Anyone who can reach
+  `toolloom web --host 0.0.0.0` can run code as you. Use an SSH tunnel instead.
+
+## Options for more control
+
+- `toolloom --confirm` asks before every tool call except `read`.
+- Interfaces can pass an `approve` hook to `Runtime.open()` to implement their own
+  policy, for example allowing only reads and edits inside the workspace.
+- For real isolation, run ToolLoom inside a container, VM or dev container, with only
+  the project mounted and only the credentials it needs.

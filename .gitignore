@@ -1,48 +1,26 @@
-# Local runtime data: SQLite DB, vault key, per-conversation workspaces, logs
-.local/
-*.db
-*.db-wal
-*.db-shm
-
-# Secrets / environment
+# Secrets
 .env
 .env.*
 !.env.example
+
+# Local runtime data
+.local/
+.toolloom/outputs/
+.toolloom/bg/
+.toolloom/uploads/
+.claude/
 
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
-.eggs/
 build/
 dist/
 .venv/
-venv/
 
-# Test / tooling caches
+# Tooling caches
 .pytest_cache/
 .ruff_cache/
-.coverage
-htmlcov/
-
-# Internal material: not published in this repository.
-# These stay in the working tree but are excluded from git, so a fresh clone
-# does not contain them. They are local working notes and tests, not product files.
-# Leading slashes anchor these to the repository root on purpose, so a rule for one
-# directory cannot accidentally match a similarly named one elsewhere.
-/Old_Docs/
-/docs/
-/tests/
-# The backend test suite is kept local too: it exercises the runtime against a real
-# database and is not part of the published tree. Run it with `uv run pytest -q`.
-/backend/tests/
-/AGENTS.md
-/BUILD_SPEC.md
-/DECISIONS.md
-/IMPLEMENTATION_PLAN.md
-/START_HERE.txt
-/.commandcode/
-/review_artifacts/
 
 # Editor / OS
 .DS_Store
@@ -50,6 +28,4 @@ htmlcov/
 .vscode/
 *.swp
 .directory
-
-# uv lock is committed; caches are not
-uv.lock.bak
+.commandcode/

@@ -1,0 +1,107 @@
+"""ToolLoom entry point.
+
+toolloom                       interactive terminal session in the current folder
+toolloom -p "fix the tests"    one-shot
+toolloom web                   web UI on http://127.0.0.1:8000
+toolloom mcp-server            serve the workspace tools over stdio to any MCP client
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="toolloom", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("command", nargs="?", default="chat", choices=["chat", "web", "mcp-server"])
+    parser.add_argument("-p", "--prompt", help="run one prompt non-interactively and exit")
+    parser.add_argument(
+        "-C",
+        "--workspace",
+        type=Path,
+        default=None,
+        help="workspace folder (default: current directory)",
+    )
+    parser.add_argument("-m", "--model", help="model id, or provider:model")
+    parser.add_argument(
+        "-i",
+        "--image",
+        type=Path,
+        action="append",
+        metavar="PATH",
+        help="attach an image to the -p prompt (repeatable)",
+    )
+    parser.add_argument("-r", "--resume", metavar="ID", help="resume a session")
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="cont",
+        action="store_true",
+        help="continue the most recent session in this workspace",
+    )
+    parser.add_argument(
+        "--confirm", action="store_true", help="ask before write/edit/python and other tool calls"
+    )
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    if args.image and args.prompt is None:
+        parser.error("-i/--image goes with -p; in a session, ask the agent to read the file")
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    if not args.verbose:
+        for noisy in ("mcp", "httpx", "mcp.server.lowlevel.server"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    from .config import load_config
+
+    workspace = (args.workspace or Path.cwd()).expanduser().resolve()
+
+    if args.command == "mcp-server":
+        from .tools.builtin import create_server
+
+        create_server(workspace).run("stdio")
+        return 0
+
+    config = load_config(workspace)
+
+    if args.command == "web":
+        try:
+            from .interfaces.web.server import run_web
+        except ImportError:
+            print("The web UI needs extras: pip install 'toolloom[web]'", file=sys.stderr)
+            return 1
+        run_web(config, args.host, args.port)
+        return 0
+
+    from .core.session import SessionStore
+    from .interfaces.cli import run_cli
+
+    resume = args.resume
+    if args.cont and not resume:
+        for meta in SessionStore(config.sessions_dir).list():
+            if Path(meta["workspace"]) == workspace:
+                resume = meta["id"]
+                break
+    return run_cli(
+        config,
+        workspace=workspace,
+        model=args.model,
+        prompt=args.prompt,
+        resume=resume,
+        confirm=args.confirm,
+        images=args.image,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
