@@ -93,3 +93,58 @@ toolloom mcp-server -C /path/to/project     # stdio
 {"mcpServers": {"toolloom": {"command": "toolloom",
                              "args": ["mcp-server", "-C", "/path/to/project"]}}}
 ```
+
+## ToolLoom as a subagent
+
+`toolloom agent-server` is an MCP server that runs whole agent turns. A stronger,
+pricier model (Claude Code, Codex) writes a precise brief and a cheaper model does
+the token-heavy work: reading code, running tests and scans, iterating. Only a short
+report comes back to the caller. It has two tools:
+
+- `delegate(task, session_id?, workspace_dir?, model_id?, max_steps?)` runs the
+  task and returns the agent's final report followed by `session_id`, status (completed,
+  step limit, failed), step and token counts, and the files it wrote or edited. Pass
+  `session_id` back to continue the same session; its history and kernel state are
+  kept (the 8 most recently used sessions stay warm).
+- `transcript(session_id, tail?, call_id?)` shows what a session did, with short
+  previews of tool results. `call_id` returns one call's full output, so the caller
+  can check the evidence without redoing the work.
+- `delegate_parallel(tasks, workspace_dirs?, model_id?, max_steps?)` runs independent
+  tasks at once, each in a fresh session, and returns every report.
+
+Subagents get an extra system prompt: work autonomously, finish with a short report
+containing evidence, and state plainly what wasn't done or verified.
+
+**Claude Code** (the workspace is the folder Claude Code starts the server in):
+
+```bash
+claude mcp add toolloom -- uv run --project /path/to/ToolLoom toolloom agent-server
+```
+
+Delegations can run for minutes, so raise the client's MCP tool timeout if it cuts
+calls off (in Claude Code, the `MCP_TOOL_TIMEOUT` environment variable, in ms).
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.toolloom]
+command = "uv"
+args = ["run", "--project", "/path/to/ToolLoom", "toolloom", "agent-server"]
+tool_timeout_sec = 1800
+```
+
+**ToolLoom itself.** Add the same server to `mcpServers` and the agent gets
+subagents through Code Mode, as `mcp.toolloom.delegate(...)`:
+
+```json
+{"mcpServers": {"toolloom": {"command": "toolloom", "args": ["agent-server"], "timeout": 0}}}
+```
+
+`"timeout": 0` turns off ToolLoom's default 300 s limit for one call. A shared server
+starts in the folder ToolLoom was launched from, so pass `workspace_dir` (an absolute
+path) when a session works somewhere else.
+
+**Limits.** Each agent server exports `TOOLLOOM_DEPTH` + 1 to everything it starts.
+A server at `TOOLLOOM_MAX_DEPTH` (default 2) refuses `delegate`, so nesting can't
+run away. Parallel delegations in the same folder can edit the same files: give each
+its own folder (for example a `git worktree`) or keep them read-only.

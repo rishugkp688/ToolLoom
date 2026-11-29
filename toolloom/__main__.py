@@ -4,6 +4,7 @@ toolloom                       interactive terminal session in the current folde
 toolloom -p "fix the tests"    one-shot
 toolloom web                   web UI on http://127.0.0.1:8000
 toolloom mcp-server            serve the workspace tools over stdio to any MCP client
+toolloom agent-server          serve a ToolLoom subagent over stdio (delegate, transcript)
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="toolloom", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("command", nargs="?", default="chat", choices=["chat", "web", "mcp-server"])
+    parser.add_argument(
+        "command", nargs="?", default="chat", choices=["chat", "web", "mcp-server", "agent-server"]
+    )
     parser.add_argument("-p", "--prompt", help="run one prompt non-interactively and exit")
     parser.add_argument(
         "-C",
@@ -73,6 +76,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     config = load_config(workspace)
+
+    if args.command == "agent-server":
+        from .interfaces.mcp_agent import run_agent_server
+
+        run_agent_server(config, workspace, args.model)
+        return 0
 
     if args.command == "web":
         try:

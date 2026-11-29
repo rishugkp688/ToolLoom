@@ -51,6 +51,9 @@ spot, and it saves what worked as a skill so the next session starts with it.
   pruned, and history is compacted into a structured hand-off note near the context
   limit. All of it is calibrated against the provider's real token counts, with
   automatic recovery from context-overflow errors.
+- **Usable as a subagent.** `toolloom agent-server` lets Claude Code, Codex or
+  ToolLoom itself delegate tasks to a cheaper model and get back a short report
+  with evidence ([details](docs/extending.md#toolloom-as-a-subagent)).
 - **Swappable layers.** The LLM gateway, the agent core and the interfaces are
   separate packages. The CLI and the web UI are both thin clients of the same
   `Runtime`.
@@ -68,6 +71,7 @@ cp .env.example .env          # add COMMANDCODE_API_KEY, or configure another pr
 uv run toolloom               # interactive terminal session in the current folder
 uv run toolloom -p "make the tests pass"     # one-shot; exits 1 if the run fails
 uv run toolloom web           # web UI at http://127.0.0.1:8000
+uv run toolloom agent-server  # subagent MCP server for Claude Code, Codex or ToolLoom
 ```
 
 To install it as a command available everywhere:
