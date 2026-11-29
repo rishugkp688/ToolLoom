@@ -14,6 +14,7 @@ flowchart TB
     subgraph interfaces["interfaces/"]
         CLI["cli.py<br/>terminal REPL"]
         WEB["web/server.py<br/>FastAPI + vanilla JS"]
+        SUB["mcp_agent.py<br/>subagent MCP server"]
     end
     subgraph core["core/"]
         RT["runtime.py<br/>wires everything per session"]
@@ -32,9 +33,11 @@ flowchart TB
         GW["gateway.py<br/>provider:model routing"]
         OA["openai.py"]
         AN["anthropic.py"]
+        CC["commandcode.py"]
     end
     CLI --> RT
     WEB --> RT
+    SUB --> RT
     RT --> AG
     AG --> CTX
     AG --> SES
@@ -47,6 +50,9 @@ flowchart TB
     K -. "mcp.server.tool() calls" .-> HUB
     GW --> OA
     GW --> AN
+    GW --> CC
+    CC --> OA
+    CC --> AN
 ```
 
 | Package | Knows about | Never imports |
@@ -56,11 +62,15 @@ flowchart TB
 | `core/` | `llm` types, `tools` hub, sessions | `interfaces` |
 | `interfaces/` | `core.Runtime` and the event stream | wire formats |
 
-OpenAI and Anthropic JSON shapes appear only in `llm/openai.py` and
-`llm/anthropic.py`. Everything above the gateway speaks the neutral types in
-`llm/types.py`: `Message`, `Image`, `ToolCall`, `ToolSpec`, `Usage` and the stream
-events `TextDelta`, `ReasoningDelta`, `ToolCallDelta` and `Completion`. User and tool
-messages can carry `images`, each a media type plus base64 data.
+Provider JSON shapes appear only in the adapters: `llm/openai.py`,
+`llm/anthropic.py` and `llm/commandcode.py`, which routes each Command Code model to
+one of the other two. Everything above the gateway speaks the neutral types in
+`llm/types.py`: `Message`, `Image`, `ToolCall`, `ToolSpec`, `Usage`, `ModelCaps`
+(what a model accepts, such as its reasoning-effort levels) and the stream events
+`TextDelta`, `ReasoningDelta`, `ToolCallDelta` and `Completion`. User and tool
+messages can carry `images`, each a media type plus base64 data. An assistant
+message can also carry `raw`: provider data an adapter must send back unchanged,
+such as Claude's signed thinking blocks. Only the adapter that wrote it reads it.
 
 ## What happens during a turn
 
@@ -99,10 +109,15 @@ sequenceDiagram
 Details worth knowing:
 
 - **Every tool call gets exactly one recorded result.** If the user interrupts while
-  tools are pending, each pending call is recorded with an explicit
-  `[interrupted by the user]` error. If the process dies mid-call, loading the
+  tools are pending, or the interface stops reading the event stream mid-batch, each
+  pending call is recorded with an explicit `[interrupted by the user]` error. If the process dies mid-call, loading the
   session adds `[interrupted: no result was recorded]` results, so the transcript
   stays valid for every provider.
+- **Interrupts reach the tool.** The MCP client doesn't tell a server when its caller
+  gives up, so when a turn is stopped mid-call `ToolHub` sends MCP's
+  `notifications/cancelled` for that request. The server cancels the handler: the
+  `python` tool interrupts its cell, and an `agent-server` stops the subagent's turn.
+  Without it the cell would keep running and the next `python` call would wait for it.
 - **Steering.** `Agent.steer(text)` queues a user message. It's delivered at the
   start of the next step, never in the middle of tool calls.
 - **Output limit.** If a reply is cut off by the output token limit, the agent asks
@@ -187,7 +202,10 @@ cheapest first:
    session, so the prompt prefix stays stable and cacheable.
 3. **Compact.** Past `compact_at` (80%), everything before the recent tail (25% of
    the window) is summarised by the model into a hand-off note with fixed sections:
-   goal, progress, files, key facts, open issues and next steps.
+   goal, progress, files, key facts, open issues and next steps. When the newest
+   message alone is bigger than that tail (a large paste or tool result), everything
+   before it is summarised instead. The cut always falls on a user or assistant
+   message, so a tool call is never separated from its result.
 
 Token counts are estimated at about four characters per token plus about 1,600 tokens
 per image, then continuously corrected using the prompt token counts the provider
@@ -204,7 +222,15 @@ one of two modes:
   `edit`, `python`). Other direct servers are named `server__tool`.
 - **code** (the default for external servers): the tools are not sent to the model.
   They become `mcp.<server>.<tool>(**kwargs)` functions in the kernel, and
-  Python-style signatures for them are written into the system prompt.
+  Python-style signatures for them are written into the system prompt. Tool and
+  argument names that aren't valid Python identifiers are shown with underscores
+  (`max-results` becomes `max_results`) and mapped back before the call.
+
+Sessions with identical MCP server settings share a connection. A different
+transport, set of headers or call timeout gets its own connection. Each session's `ToolHub` adds
+that session's workspace to every `tools/call` as `_meta["toolloom/workspace"]`.
+Servers that don't know the key ignore it; `toolloom agent-server` uses it as the
+default folder for a delegation.
 
 A Code Mode call travels from the kernel back through the host:
 
@@ -239,9 +265,10 @@ Images enter in four places and leave through the provider adapters:
 
 The adapters translate them. Anthropic accepts images inside `tool_result` blocks.
 Chat Completions doesn't, so `llm/openai.py` sends a tool batch's images in a user
-message right after the tool results. Images over 3.75 MB, or in formats other than
-PNG, JPEG, GIF and WebP, are refused with an error telling the model to downscale or
-convert them.
+message right after the tool results. ToolLoom accepts PNG, JPEG, GIF and WebP
+images up to 3.75 MB each. File attachments and `show()` report errors for
+unsupported images. For external MCP results the hub omits the image and adds a
+text note to the tool output.
 
 ## The Python kernel
 
@@ -260,9 +287,16 @@ at a per-cell capture file, so `print` and subprocess output are both captured.
   different interpreter than ToolLoom (the `python` setting).
 - `.toolloom/tools/` (project) and `~/.toolloom/tools/` (global) are on `sys.path`,
   so saved helper modules are importable.
-- A timeout kills the kernel (its state is lost and the result says so). Interrupting
-  a turn sends SIGINT first to keep the state, and kills the kernel only if it
-  doesn't stop.
+- `sh()` runs each command in its own process group, so its timeout, or an
+  interrupt, kills everything the command started, not just the shell. While it runs
+  it leaves a marker naming the group in the kernel's temporary folder, so the host
+  can kill that group too when it kills the kernel.
+- A cell timeout kills the kernel and everything it started (its state is lost and the
+  result says so). Interrupting a turn sends SIGINT to the kernel process only, so
+  its state and any `bg()` jobs survive, and kills the kernel only if the cell
+  doesn't stop within a few seconds. The kernel holds its lock until the interrupt
+  has finished, so the next cell never shares the pipe with a cell that is still
+  unwinding.
 
 ## The web server
 

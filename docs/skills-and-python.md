@@ -20,7 +20,7 @@ These names are always available:
 
 | Name | What it does |
 | --- | --- |
-| `sh(cmd, timeout=None, quiet=False, cwd=None)` | Run a shell command, print its combined output, return a result with `.code`, `.out` and `.ok` |
+| `sh(cmd, timeout=None, quiet=False, cwd=None)` | Run a shell command, print its combined output, return a result with `.code`, `.out` and `.ok`. On timeout it kills the command and everything it started and returns a failed result with the output so far |
 | `bg(cmd, name=None, cwd=None)` | Start a long-running process; returns a handle with `.tail(n)`, `.wait_for(text, timeout)`, `.stop()` and `.alive` |
 | `jobs()` | Every background process started in this kernel |
 | `skills()` | Every skill available here, highest priority first |
@@ -32,13 +32,19 @@ These names are always available:
 | `ROOT` | The workspace folder |
 
 A cell has a timeout (120 seconds unless the model asks for more). When a cell times
-out, the kernel restarts and its state is lost, and the result says so. Run servers
+out, the kernel restarts and its state is lost (background jobs stop too), and the
+result says so. Interrupting a turn stops the cell (it gets a `KeyboardInterrupt`)
+but keeps the kernel's state and its `bg()` jobs, so the next cell runs at once.
+An `mcp.<server>.<tool>()` call the cell was waiting on is cancelled too. Run servers
 and watchers with `bg()` instead of waiting on them.
 
 The kernel uses the same Python as ToolLoom unless `python` in the
 [configuration](configuration.md) points at another interpreter, such as a project's
-`.venv/bin/python`. Packages the agent installs with `sh("pip install ...")` land in
-that interpreter.
+`.venv/bin/python`. The system prompt names that interpreter and the command that
+installs into it: `uv pip install --python <interpreter> <package>` when uv is on
+`PATH`, otherwise `<interpreter> -m pip install <package>`. ToolLoom's own venv is
+made by uv and has no pip, and a bare `uv pip install` (or `--system`) would install
+into a different Python.
 
 ## Skills
 
@@ -168,11 +174,26 @@ the system prompt, so the agent knows it can `import` it:
 
 ```python
 # .toolloom/tools/jira.py
-"""Search and update Jira issues for this project."""
+"""List unassigned issue keys from a Jira search response."""
 
-def search(jql: str) -> list[dict]:
-    ...
+def unassigned(response: dict) -> list[str]:
+    return [issue["key"] for issue in response["issues"] if issue["fields"]["assignee"] is None]
 ```
+
+For example, given a saved Jira search response with the `assignee` field,
+run this in the kernel.
+
+```python
+import json
+from pathlib import Path
+from jira import unassigned
+
+unassigned(json.loads(Path("issues.json").read_text(encoding="utf-8")))
+```
+
+New modules are importable on the next cell, even when you create the toolbox
+folder mid-session. After editing an already imported module, use
+`importlib.reload(module)` to load its changes.
 
 Use a skill when the knowledge is *how to do a task* (steps, scripts, templates).
 Use a toolbox module when it's *a function you call*. Files starting with `_` are
@@ -182,8 +203,8 @@ not listed.
 
 External MCP servers run in Code Mode by default: their tools become functions under
 `mcp`, with Python-style signatures written into the system prompt. The model can
-loop, filter and combine results in one cell, and only what it prints enters the
-context:
+loop, filter and combine results in one cell. Printed output, the final expression
+and images passed to `show()` enter the context.
 
 ```python
 issues = mcp.github.list_issues(owner="me", repo="app", state="open")
@@ -191,6 +212,8 @@ stale = [i for i in issues if i["comments"] == 0]
 print(len(stale), "stale issues:", [i["number"] for i in stale[:10]])
 ```
 
+Argument names that aren't valid Python identifiers appear with underscores in the
+signatures (`max-results` becomes `max_results`) and are mapped back for the server.
 Results are parsed: structured content when the server provides it, otherwise JSON
 when the text parses, otherwise the raw text. A failing call raises `ToolError`. If
 the tool returned images, the result is `{"result": ..., "images": [...]}`, ready for

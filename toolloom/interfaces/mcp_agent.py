@@ -17,12 +17,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
 
 from ..core.runtime import Runtime
+from ..llm.types import check_effort
+from ..tools.hub import WORKSPACE_META
 from .render import describe_call, preview
 
 DEFAULT_MAX_DEPTH = 2
@@ -63,6 +66,20 @@ def _max_depth() -> int:
         return DEFAULT_MAX_DEPTH
 
 
+def _caller_workspace(ctx: Context) -> Path | None:
+    """The folder of the session that made this call, when the client says (ToolLoom
+    sends it in the request's `_meta`; other clients don't)."""
+    try:
+        meta = ctx.request_context.meta
+    except (AttributeError, LookupError, ValueError):
+        return None
+    value = (getattr(meta, "model_extra", None) or {}).get(WORKSPACE_META)
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value).expanduser()
+    return path.resolve() if path.is_absolute() and path.is_dir() else None
+
+
 def _report(final: str, sid: str, stop: str, stats: dict[str, Any]) -> str:
     status = {
         "end_turn": "completed",
@@ -88,13 +105,13 @@ def _report(final: str, sid: str, stop: str, stats: dict[str, Any]) -> str:
 
 
 def _transcript(messages: list, tail: int, call_id: str | None) -> str:
-    results = {m.tool_call_id: m for m in messages if m.role == "tool"}
     if call_id:
-        res = results.get(call_id)
-        if res is None:
-            return f"No tool call {call_id!r} in this session."
-        return res.content
+        for m in reversed(messages):
+            if m.role == "tool" and m.tool_call_id == call_id:
+                return m.content
+        return f"No tool call {call_id!r} in this session."
     rows: list[str] = []
+    pending: dict[str, int] = {}
     for m in messages:
         if m.role == "user":
             rows.append("user: " + preview(m.content, 3))
@@ -102,13 +119,16 @@ def _transcript(messages: list, tail: int, call_id: str | None) -> str:
             if m.content.strip():
                 rows.append("assistant: " + preview(m.content, 3))
             for c in m.tool_calls:
-                res = results.get(c.id)
-                mark = " [error]" if res is not None and res.is_error else ""
-                body = preview(res.content, 4) if res is not None else "(no result)"
-                rows.append(
-                    f"{c.name} [{c.id}]{mark}: {describe_call(c.name, c.arguments)}\n"
-                    + "\n".join("  │ " + line for line in body.splitlines())
-                )
+                pending[c.id] = len(rows)
+                rows.append(f"{c.name} [{c.id}]: {describe_call(c.name, c.arguments)}")
+        elif m.role == "tool" and m.tool_call_id in pending:
+            index = pending.pop(m.tool_call_id)
+            if m.is_error:
+                rows[index] += " [error]"
+            lines = preview(m.content, 4).splitlines()
+            rows[index] += "\n" + "\n".join("  │ " + line for line in lines)
+    for index in pending.values():
+        rows[index] += "\n  │ (no result)"
     shown = rows[-tail:] if tail > 0 else rows
     head = [f"… {len(rows) - len(shown)} earlier entries omitted"] if len(shown) < len(rows) else []
     return "\n".join(head + shown) or "(empty session)"
@@ -143,6 +163,7 @@ def create_agent_server(
         workspace_dir: str | None,
         model_id: str | None,
         max_steps: int | None,
+        effort: str | None = None,
         label: str = "",
     ) -> str:
         nonlocal tick
@@ -150,61 +171,72 @@ def create_agent_server(
             raise ValueError(
                 f"subagent depth limit reached ({depth}/{max_depth}); do the task yourself"
             )
+        set_effort = bool(effort and effort.strip())  # "default" resets to the provider's
+        effort = check_effort(effort)  # reject a bad level before opening a session
         live = runtime.live.get(session_id) if session_id else None
-        if live is not None and live.task is not None and not live.task.done():
-            raise ValueError(f"session {session_id} is already running a task")
         if live is None:
-            ws = workspace
+            # Default to the caller's folder; the server's own is the fallback.
+            ws = _caller_workspace(ctx) or workspace
             if workspace_dir and not session_id:
-                ws = (workspace / Path(workspace_dir).expanduser()).resolve()
+                ws = (ws / Path(workspace_dir).expanduser()).resolve()
                 if not ws.is_dir():
                     raise ValueError(f"workspace_dir {ws} is not a folder")
             try:
                 live = await runtime.open(session_id, workspace=ws, model=model_id or model)
             except (FileNotFoundError, KeyError) as exc:
                 raise ValueError(f"unknown session_id {session_id!r}") from exc
+        if live.task is not None and not live.task.done():
+            raise ValueError(f"session {session_id} is already running a task")
         if model_id:
             live.set_model(model_id)
+        if set_effort:
+            live.set_effort(effort)
         base = runtime.config.agent
         live.agent.config = dataclasses.replace(base, max_steps=max_steps or base.max_steps)
         tick += 1
         used[live.id] = tick
 
         final, stop = "", "error"
+        writes: dict[str, str] = {}
         stats: dict[str, Any] = {
             "steps": 0, "tool_calls": 0, "tool_errors": 0,
             "input_tokens": 0, "output_tokens": 0, "files": set(), "errors": [],
         }
         live.task = asyncio.current_task()
         try:
-            async for ev in live.run(task):
-                kind = ev["type"]
-                if kind == "assistant":
-                    stats["steps"] += 1
-                    msg = ev["message"]
-                    usage = msg.get("usage") or {}
-                    stats["input_tokens"] += sum(
-                        usage.get(k, 0)
-                        for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")
-                    )
-                    stats["output_tokens"] += usage.get("output_tokens", 0)
-                    if msg.get("content", "").strip():
-                        final = msg["content"]
-                elif kind == "tool_start":
-                    stats["tool_calls"] += 1
-                    args = ev["arguments"]
-                    if ev["name"] in ("write", "edit") and isinstance(args.get("path"), str):
-                        stats["files"].add(args["path"])
-                    await ctx.report_progress(
-                        stats["tool_calls"],
-                        message=f"{label}{ev['name']}: {describe_call(ev['name'], args)}"[:200],
-                    )
-                elif kind == "tool_result" and ev["is_error"]:
-                    stats["tool_errors"] += 1
-                elif kind == "error":
-                    stats["errors"].append(ev["message"])
-                elif kind == "done":
-                    stop = ev["stop_reason"]
+            async with aclosing(live.run(task)) as events:
+                async for ev in events:
+                    kind = ev["type"]
+                    if kind == "assistant":
+                        stats["steps"] += 1
+                        msg = ev["message"]
+                        usage = msg.get("usage") or {}
+                        stats["input_tokens"] += sum(
+                            usage.get(k, 0)
+                            for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens")
+                        )
+                        stats["output_tokens"] += usage.get("output_tokens", 0)
+                        if msg.get("content", "").strip():
+                            final = msg["content"]
+                    elif kind == "tool_start":
+                        stats["tool_calls"] += 1
+                        args = ev["arguments"]
+                        if ev["name"] in ("write", "edit") and isinstance(args.get("path"), str):
+                            writes[ev["id"]] = args["path"]
+                        await ctx.report_progress(
+                            stats["tool_calls"],
+                            message=f"{label}{ev['name']}: {describe_call(ev['name'], args)}"[:200],
+                        )
+                    elif kind == "tool_result":
+                        path = writes.pop(ev["id"], None)
+                        if ev["is_error"]:
+                            stats["tool_errors"] += 1
+                        elif path is not None:
+                            stats["files"].add(path)
+                    elif kind == "error":
+                        stats["errors"].append(ev["message"])
+                    elif kind == "done":
+                        stop = ev["stop_reason"]
         finally:
             live.agent.config = base
             live.task = None
@@ -220,17 +252,21 @@ def create_agent_server(
         workspace_dir: str | None = None,
         model_id: str | None = None,
         max_steps: int | None = None,
+        effort: str | None = None,
     ) -> str:
         """Run a ToolLoom agent on `task` and return its final report.
 
         task: a self-contained brief (goal, files, constraints, how to verify, what to report).
         session_id: continue an earlier delegation instead of starting fresh.
-        workspace_dir: folder to work in, absolute or relative to the server's workspace
-          (ignored when continuing a session).
+        workspace_dir: folder to work in, absolute or relative to the default folder
+          (ignored when continuing a session). The default is the calling ToolLoom
+          session's workspace, or else the folder this server was started in.
         model_id: model for this delegation, e.g. "provider:model" (default: server's).
         max_steps: cap on model steps for this delegation.
+        effort: reasoning effort, one of low, medium, high, xhigh, max, or "default"
+          (kept for later turns of the session). Lower is cheaper and faster.
         """
-        return await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps)
+        return await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps, effort)
 
     @server.tool()
     async def delegate_parallel(
@@ -239,10 +275,12 @@ def create_agent_server(
         workspace_dirs: list[str] | None = None,
         model_id: str | None = None,
         max_steps: int | None = None,
-    ) -> str:
+        effort: str | None = None,
+    ) -> list[str]:
         """Run several independent tasks at once, each in a fresh session, and return
-        every report (same fields as `delegate`). workspace_dirs, if given, pairs one
-        folder with each task; tasks sharing a folder must not edit the same files."""
+        a list of reports in task order (each has the same fields as `delegate`'s).
+        workspace_dirs, if given, pairs one folder with each task; tasks sharing a
+        folder must not edit the same files."""
         if depth >= max_depth:
             raise ValueError(
                 f"subagent depth limit reached ({depth}/{max_depth}); do the tasks yourself"
@@ -252,25 +290,25 @@ def create_agent_server(
         dirs = workspace_dirs or [None] * len(tasks)
         results = await asyncio.gather(
             *(
-                run_one(t, ctx, None, d, model_id, max_steps, label=f"[{i}] ")
+                run_one(t, ctx, None, d, model_id, max_steps, effort, label=f"[{i}] ")
                 for i, (t, d) in enumerate(zip(tasks, dirs, strict=True), 1)
             ),
             return_exceptions=True,
         )
-        parts = []
-        for i, res in enumerate(results, 1):
+        reports = []
+        for res in results:
             if isinstance(res, BaseException):
                 if not isinstance(res, Exception):
                     raise res
                 res = f"failed to start: {res}"
-            parts.append(f"## task {i}\n\n{res}")
-        return "\n\n".join(parts)
+            reports.append(res)
+        return reports
 
     @server.tool()
     async def transcript(session_id: str, tail: int = 30, call_id: str | None = None) -> str:
         """Show what a delegated session did: its messages and tool calls with short
         result previews (the last `tail` entries; 0 for all). Pass `call_id` (shown in
-        brackets) to get that one tool call's full output."""
+        brackets) to get its recorded output, including the file path for spilled output."""
         live = runtime.live.get(session_id)
         try:
             session = live.session if live else runtime.store.load(session_id)

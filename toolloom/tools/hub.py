@@ -21,6 +21,7 @@ import re
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from mcp import ClientSession, types
@@ -28,6 +29,11 @@ from mcp import ClientSession, types
 from ..llm.types import IMAGE_TYPES, MAX_IMAGE_BYTES, Image, ToolSpec
 
 log = logging.getLogger("toolloom.tools")
+
+# `_meta` key on every tools/call: the calling session's workspace folder. Servers are
+# shared by all sessions, so a server that works on files (e.g. `toolloom agent-server`)
+# reads this to default to the caller's folder instead of the one it was started in.
+WORKSPACE_META = "toolloom/workspace"
 
 
 @dataclass
@@ -156,12 +162,26 @@ class Connection:
         if self.instructions is None and self.spec.instance is not None:
             self.instructions = getattr(self.spec.instance, "instructions", None)
 
-    async def call(self, tool: str, args: dict[str, Any]) -> ToolOutput:
+    async def call(
+        self, tool: str, args: dict[str, Any], meta: dict[str, Any] | None = None
+    ) -> ToolOutput:
         if self.session is None:
             return ToolOutput(f"MCP server {self.name!r} is not connected ({self.error})", True)
         timeout = timedelta(seconds=self.spec.timeout) if self.spec.timeout else None
+        session = self.session
+        # The SDK assigns this id synchronously when call_tool starts, so reading it
+        # here names exactly this request (it has no public accessor).
+        request_id = getattr(session, "_request_id", None)
         try:
-            result = await self.session.call_tool(tool, args, read_timeout_seconds=timeout)
+            result = await session.call_tool(
+                tool, args, read_timeout_seconds=timeout, meta=meta
+            )
+        except asyncio.CancelledError:
+            # The SDK doesn't tell the server when a caller gives up, so the handler
+            # (e.g. a python cell) would keep running. Send notifications/cancelled.
+            if request_id is not None:
+                await asyncio.shield(_send_cancel(session, request_id))
+            raise
         except Exception as exc:  # noqa: BLE001 - protocol errors become tool errors
             return ToolOutput(f"{type(exc).__name__}: {exc}", True)
         return _convert(result)
@@ -173,6 +193,18 @@ class Connection:
                 await asyncio.wait_for(self._task, 10)
             except (TimeoutError, Exception):  # noqa: BLE001
                 self._task.cancel()
+
+
+async def _send_cancel(session: ClientSession, request_id: int) -> None:
+    note = types.CancelledNotification(
+        params=types.CancelledNotificationParams(
+            requestId=request_id, reason="interrupted by the user"
+        )
+    )
+    try:
+        await session.send_notification(types.ClientNotification(note))
+    except Exception:  # noqa: BLE001 - the server may already be gone
+        log.debug("could not send cancellation for request %s", request_id, exc_info=True)
 
 
 def _convert(result: types.CallToolResult) -> ToolOutput:
@@ -212,9 +244,10 @@ def py_name(name: str) -> str:
 class ToolHub:
     """The set of MCP servers one agent session can use."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path | None = None) -> None:
         self.connections: dict[str, Connection] = {}
         self._owned: set[str] = set()
+        self._meta = {WORKSPACE_META: str(workspace)} if workspace is not None else None
 
     async def add(self, spec: ServerSpec) -> Connection:
         conn = Connection(spec)
@@ -263,16 +296,24 @@ class ToolHub:
                 f"Arguments were not valid JSON: {args['__invalid_json__'][:500]}", True
             )
         conn, tool = entry
-        return await conn.call(tool.name, args)
+        return await conn.call(tool.name, args, self._meta)
 
     # -- code mode ----------------------------------------------------------------------
 
     def _code(self) -> dict[str, Connection]:
         return {py_name(c.name): c for c in self.connections.values() if c.spec.mode == "code"}
 
-    def code_index(self) -> dict[str, dict[str, list[str]]]:
+    def code_index(self) -> dict[str, dict[str, list[Any]]]:
+        """{py_server: {py_tool: [server, tool, {py_arg: arg}]}} for the kernel.
+
+        The last item maps argument names that aren't Python identifiers (shown in the
+        signature as py_name(arg)) back to the names the server expects.
+        """
         return {
-            server: {py_name(t.name): [conn.name, t.name] for t in conn.tools}
+            server: {
+                py_name(t.name): [conn.name, t.name, _arg_renames(t.inputSchema)]
+                for t in conn.tools
+            }
             for server, conn in self._code().items()
         }
 
@@ -280,7 +321,7 @@ class ToolHub:
         conn = self.connections.get(server)
         if conn is None:
             return False, f"unknown MCP server {server!r}"
-        out = await conn.call(tool, args)
+        out = await conn.call(tool, args, self._meta)
         if out.is_error:
             return False, out.text
         value = out.structured
@@ -357,6 +398,11 @@ _PY_TYPES = {
     "object": "dict",
     "null": "None",
 }
+
+
+def _arg_renames(schema: dict[str, Any] | None) -> dict[str, str]:
+    props = (schema or {}).get("properties") or {}
+    return {py_name(k): k for k in props if py_name(k) != k}
 
 
 def _signature(schema: dict[str, Any] | None) -> str:

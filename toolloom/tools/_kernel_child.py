@@ -5,7 +5,7 @@ User code never sees those pipes: fd 0 is /dev/null and fds 1/2 point at a
 per-execution capture file, so ``print`` and subprocesses are both captured.
 
 host -> kernel  {"op": "exec", "code": str, "out": path,
-                 "tools": {py_server: {py_tool: [server, tool]}}}
+                 "tools": {py_server: {py_tool: [server, tool, {py_arg: arg}]}}}
 kernel -> host  {"op": "call", "id": n, "server": str, "tool": str, "args": {...}}
 host -> kernel  {"op": "result", "id": n, "ok": bool, "value": any, "error": str}
 kernel -> host  {"op": "done", "error": bool, "images": [{"media_type", "data"}]}
@@ -24,6 +24,7 @@ import json
 import linecache
 import os
 import re
+import signal
 import subprocess
 import sys
 import traceback
@@ -37,6 +38,7 @@ os.dup2(_null, 2)
 sys.stdin = open(os.devnull)  # noqa: SIM115
 
 _KERNEL_FILE = os.path.abspath(__file__)
+_WORKSPACE = os.getcwd()
 _cell_counter = 0
 _tool_index: dict = {}
 _loop = asyncio.new_event_loop()
@@ -90,10 +92,11 @@ class _Server:
                 f"MCP server {self._py_name!r} has no tool {name!r}. "
                 f"Available: {sorted(self._tools())}"
             )
-        server, tool = target
+        server, tool, *rest = target
+        renames = rest[0] if rest else {}  # e.g. max_results -> "max-results"
 
         def invoke(**kwargs):
-            return _call_tool(server, tool, kwargs)
+            return _call_tool(server, tool, {renames.get(k, k): v for k, v in kwargs.items()})
 
         invoke.__name__ = name
         return invoke
@@ -139,21 +142,73 @@ class ShellResult:
 
 
 def sh(cmd, timeout=None, quiet=False, cwd=None):
-    """Run a shell command; print its combined output and return a ShellResult."""
-    proc = subprocess.run(
+    """Run a shell command; print its combined output and return a ShellResult.
+
+    The command runs in its own process group, so a timeout or an interrupt stops
+    everything it started, not just the shell. A timeout returns a failed result with
+    the output so far instead of raising."""
+    posix = os.name == "posix"
+    proc = subprocess.Popen(
         cmd,
         shell=True,
         cwd=cwd,
-        timeout=timeout,
         text=True,
         errors="replace",
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        start_new_session=posix,
     )
-    if not quiet and proc.stdout:
-        print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
-    return ShellResult(proc.returncode, proc.stdout)
+    # Tell the host about the group: if it kills the kernel, it kills this group too.
+    marker = None
+    track = os.environ.get("TOOLLOOM_KERNEL_TMP")
+    if posix and track:
+        marker = os.path.join(track, f"sh-{proc.pid}.pgid")
+        try:
+            with open(marker, "w") as f:
+                f.write(str(proc.pid))
+        except OSError:
+            marker = None
+    timed_out = False
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+            try:
+                out, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:  # something escaped the group and holds the pipe
+                proc.stdout.close()
+                out = ""
+    except BaseException:  # KeyboardInterrupt (turn stopped) or anything else
+        _kill_group(proc)
+        proc.wait()
+        raise
+    finally:
+        if marker:
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
+    out = out or ""
+    if timed_out:
+        out += ("" if not out or out.endswith("\n") else "\n") + (
+            f"[timed out after {timeout:g}s; the command and everything it started were killed]\n"
+        )
+    if not quiet and out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    return ShellResult(proc.returncode, out)
+
+
+def _kill_group(proc):
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 # --- background processes -------------------------------------------------------------
@@ -215,7 +270,7 @@ def bg(cmd, name=None, cwd=None):
     name = name or f"job{len(_jobs) + 1}"
     if name in _jobs and _jobs[name].alive:
         raise ValueError(f"background job {name!r} is already running")
-    folder = os.path.join(os.getcwd(), ".toolloom", "bg")
+    folder = os.path.join(_WORKSPACE, ".toolloom", "bg")
     os.makedirs(folder, exist_ok=True)
     log = os.path.join(folder, f"{name}.log")
     out = open(log, "w", encoding="utf-8")  # noqa: SIM115 - owned by the child
@@ -247,7 +302,7 @@ def save_skill(name, description, instructions, files=None, scope="global"):
     if not str(description).strip():
         raise ValueError("description is required")
     if scope == "project":
-        root = os.path.join(os.getcwd(), ".toolloom", "skills")
+        root = os.path.join(_WORKSPACE, ".toolloom", "skills")
     else:
         root = os.path.join(os.environ.get("TOOLLOOM_HOME") or os.path.expanduser("~/.toolloom"),
                             "skills")
@@ -329,6 +384,7 @@ class Skill:
         proc = subprocess.run(
             argv, timeout=timeout, text=True, errors="replace", stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cwd=_WORKSPACE,
             env={**os.environ, "SKILL_DIR": self.path},
         )
         if not quiet and proc.stdout:
@@ -466,6 +522,9 @@ _namespace = {
 
 def _run_cell(code):
     global _cell_counter
+    # The workspace can acquire its first toolbox directory between cells.
+    # Python otherwise remembers that a sys.path entry didn't exist.
+    importlib.invalidate_caches()
     _cell_counter += 1
     filename = f"<cell {_cell_counter}>"
     linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
@@ -524,7 +583,7 @@ def main():
         if path not in sys.path:
             sys.path.insert(0, path)
     sys.path.insert(0, os.getcwd())
-    _namespace["ROOT"] = os.getcwd()
+    _namespace["ROOT"] = _WORKSPACE
     _send({"op": "ready", "pid": os.getpid()})
     while True:
         msg = _recv()

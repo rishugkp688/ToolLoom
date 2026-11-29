@@ -8,11 +8,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ..config import Config, _read_json
 from ..llm.gateway import Gateway, build_provider
+from ..llm.types import check_effort
 from ..tools.builtin import create_server
 from ..tools.hub import Connection, ServerSpec, ToolHub
 from ..tools.kernel import Kernel
@@ -62,6 +65,7 @@ class AgentSession:
             model=model,
             config=runtime.config.agent,
             context=runtime.config.context,
+            effort=session.meta.get("effort"),
         )
         self.task: asyncio.Task | None = None
 
@@ -89,11 +93,24 @@ class AgentSession:
             toolbox=self.toolbox(),
             extra=self.runtime.config.system_prompt_extra,
             base=self.runtime.base_prompt(),
+            python=self.kernel.python,
         )
 
     def set_model(self, model: str) -> None:
         self.agent.model = model
         self.session.update_meta(model=model)
+
+    def effort_info(self) -> dict[str, Any]:
+        """The levels the current model accepts and the one actually sent."""
+        caps = self.runtime.gateway.capabilities(self.agent.model)
+        return {"efforts": list(caps.efforts), "effective_effort": caps.clamp(self.agent.effort)}
+
+    def set_effort(self, effort: str | None) -> str | None:
+        """Set the reasoning effort for the next model calls (None: provider default)."""
+        effort = check_effort(effort)  # raises ValueError for an unknown level
+        self.agent.effort = effort
+        self.session.update_meta(effort=effort)
+        return effort
 
     def run(self, text: str, images=None):
         return self.agent.run(text, images)
@@ -102,6 +119,8 @@ class AgentSession:
         return {
             **self.session.meta,
             "model": self.agent.model,
+            "effort": self.agent.effort,  # what the user chose
+            **self.effort_info(),
             "running": self.task is not None and not self.task.done(),
             "servers": self.hub.summary(),
             "skills": [
@@ -113,8 +132,10 @@ class AgentSession:
         }
 
     async def close(self) -> None:
-        if self.task and not self.task.done():
-            self.task.cancel()
+        task = self.task
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await self.hub.close()
         await self.kernel.close()
 
@@ -132,30 +153,31 @@ class Runtime:
         self.store = SessionStore(config.sessions_dir)
         self.extra_servers = list(extra_servers or [])
         self.live: dict[str, AgentSession] = {}
+        self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._pool: dict[str, Connection] = {}
         self._pool_lock = asyncio.Lock()
 
-    def _server_specs(self, workspace: Path) -> list[ServerSpec]:
-        raw = dict(self.config.mcp_servers)
+    def _project_servers(self, workspace: Path) -> dict[str, Any]:
         local = _read_json(workspace / ".toolloom" / "config.json")
-        raw.update(local.get("mcpServers", {}))
+        return local.get("mcpServers", local.get("mcp_servers", {}))
+
+    def _server_specs(self, workspace: Path) -> list[ServerSpec]:
+        raw = {**self.config.mcp_servers, **self._project_servers(workspace)}
+        if "workspace" in raw:
+            log.warning("ignoring MCP config for reserved built-in server 'workspace'")
+            del raw["workspace"]
         specs = [ServerSpec.from_config(n, v) for n, v in raw.items() if not v.get("disabled")]
         return specs + self.extra_servers
 
+    @staticmethod
+    def _pool_key(spec: ServerSpec) -> str:
+        settings = {f.name: getattr(spec, f.name) for f in fields(spec) if f.name != "instance"}
+        settings["instance"] = id(spec.instance) if spec.instance is not None else None
+        return json.dumps(settings, sort_keys=True)
+
     async def _shared(self, spec: ServerSpec) -> Connection:
-        """External servers are started once and shared by every session."""
-        key = (
-            spec.name
-            + ":"
-            + (
-                str(id(spec.instance))
-                if spec.instance is not None
-                else json.dumps(
-                    {k: getattr(spec, k) for k in ("command", "args", "env", "cwd", "url", "mode")},
-                    sort_keys=True,
-                )
-            )
-        )
+        """External servers are shared when their full connection settings match."""
+        key = self._pool_key(spec)
         async with self._pool_lock:
             conn = self._pool.get(key)
             if conn is None:
@@ -174,19 +196,42 @@ class Runtime:
         workspace: Path | str | None = None,
         model: str | None = None,
         approve: Approver | None = None,
+        effort: str | None = None,
     ) -> AgentSession:
-        if session_id and session_id in self.live:
-            return self.live[session_id]
-        if session_id:
-            session = self.store.load(session_id)
-        else:
+        """Open a session. `effort` sets the reasoning effort (for a new session, the
+        config's default applies when it's None)."""
+        override_effort = effort is not None
+        effort = check_effort(effort)
+        session = None
+        if session_id is None:
             session = self.store.create(
                 Path(workspace or Path.cwd()), model or self.gateway.default_model
             )
+            session.update_meta(effort=effort if override_effort else self.config.effort)
+            session_id = session.id
+        # Several web requests can resume a cold session at once. Its kernel and
+        # in-memory transcript must have a single owner.
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            live = self.live.get(session_id)
+            if live is None:
+                if session is None:
+                    session = self.store.load(session_id)
+                    if override_effort:
+                        session.update_meta(effort=effort)
+                live = await self._open_session(session, model, approve)
+                self.live[session_id] = live
+            elif override_effort:
+                live.set_effort(effort)
+            return live
+
+    async def _open_session(
+        self, session: Session, model: str | None, approve: Approver | None
+    ) -> AgentSession:
         ws = session.workspace
         ws.mkdir(parents=True, exist_ok=True)
+        specs = self._server_specs(ws)
 
-        hub = ToolHub()
+        hub = ToolHub(ws)
         kernel = Kernel(
             ws,
             python=self.config.python,
@@ -209,12 +254,11 @@ class Runtime:
                 instance=create_server(ws, kernel),
             )
         )
-        for spec in self._server_specs(ws):
+        for spec in specs:
             hub.attach(await self._shared(spec))
 
         live = AgentSession(self, session, hub, kernel, model or session.meta.get("model"))
         live.agent.approve = approve
-        self.live[session.id] = live
         return live
 
     # -- system prompt override (~/.toolloom/system_prompt.md) ----------------------------
@@ -249,14 +293,10 @@ class Runtime:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    def _pooled(self, name: str) -> list[tuple[str, Connection]]:
-        return [(k, c) for k, c in self._pool.items() if c.name == name]
-
     def servers(self) -> list[dict[str, Any]]:
         out = []
         for name, raw in self.config.mcp_servers.items():
-            conns = [c for _, c in self._pooled(name)]
-            conn = conns[-1] if conns else None
+            conn = self._pool.get(self._pool_key(ServerSpec.from_config(name, raw)))
             out.append({
                 "name": name,
                 "config": raw,
@@ -272,14 +312,25 @@ class Runtime:
         return out
 
     async def _drop(self, name: str) -> None:
+        raw = self.config.mcp_servers.get(name)
+        if raw is None:
+            return
+        key = self._pool_key(ServerSpec.from_config(name, raw))
+        conn = self._pool.get(key)
+        keep = False
         for live in self.live.values():
-            live.hub.detach(name)
-        for key, conn in self._pooled(name):
+            if name in self._project_servers(live.workspace):
+                keep |= live.hub.connections.get(name) is conn
+            else:
+                live.hub.detach(name)
+        if conn is not None and not keep:
             self._pool.pop(key, None)
             await conn.close()
 
     async def set_server(self, name: str, raw: dict[str, Any]) -> dict[str, Any]:
         """Add or replace an MCP server, persist it, and hot-attach it to live sessions."""
+        if name == "workspace":
+            raise ValueError("'workspace' is the built-in server")
         ServerSpec.from_config(name, raw)  # validate field names early
         await self._drop(name)
         self.config.mcp_servers[name] = raw
@@ -287,7 +338,8 @@ class Runtime:
         if not raw.get("disabled"):
             conn = await self._shared(ServerSpec.from_config(name, raw))
             for live in self.live.values():
-                live.hub.attach(conn)
+                if name not in self._project_servers(live.workspace):
+                    live.hub.attach(conn)
         return next(s for s in self.servers() if s["name"] == name)
 
     async def remove_server(self, name: str) -> None:
@@ -301,11 +353,12 @@ class Runtime:
         return await self.set_server(name, self.config.mcp_servers[name])
 
     async def close_session(self, session_id: str) -> None:
-        live = self.live.pop(session_id, None)
-        if live:
-            await live.close()
-            if not live.session.messages:  # don't keep sessions nobody used
-                self.store.delete(session_id)
+        async with self._session_locks.setdefault(session_id, asyncio.Lock()):
+            live = self.live.pop(session_id, None)
+            if live:
+                await live.close()
+                if not live.session.messages:  # don't keep sessions nobody used
+                    self.store.delete(session_id)
 
     async def delete_session(self, session_id: str) -> None:
         await self.close_session(session_id)

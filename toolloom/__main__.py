@@ -14,6 +14,8 @@ import logging
 import sys
 from pathlib import Path
 
+from .llm.types import EFFORTS
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -31,6 +33,12 @@ def main(argv: list[str] | None = None) -> int:
         help="workspace folder (default: current directory)",
     )
     parser.add_argument("-m", "--model", help="model id, or provider:model")
+    parser.add_argument(
+        "-e",
+        "--effort",
+        choices=["default", *EFFORTS],
+        help="reasoning effort (default: the provider's; not every model supports every level)",
+    )
     parser.add_argument(
         "-i",
         "--image",
@@ -80,6 +88,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "agent-server":
         from .interfaces.mcp_agent import run_agent_server
 
+        if args.effort:
+            config.effort = None if args.effort == "default" else args.effort
         run_agent_server(config, workspace, args.model)
         return 0
 
@@ -89,7 +99,11 @@ def main(argv: list[str] | None = None) -> int:
         except ImportError:
             print("The web UI needs extras: pip install 'toolloom[web]'", file=sys.stderr)
             return 1
-        run_web(config, args.host, args.port)
+        if args.model:
+            config.model = args.model
+        if args.effort:
+            config.effort = None if args.effort == "default" else args.effort
+        run_web(config, args.host, args.port, workspace=workspace)
         return 0
 
     from .core.session import SessionStore
@@ -105,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         config,
         workspace=workspace,
         model=args.model,
+        effort=args.effort,
         prompt=args.prompt,
         resume=resume,
         confirm=args.confirm,

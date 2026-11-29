@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -91,8 +92,8 @@ def _skip(folder: str, names: list[str]) -> set[str]:
 def _copy_skill_dirs(source: Path, root: Path, overwrite: bool) -> list[str]:
     """Copy every folder under `source` that contains a SKILL.md into `root`."""
     installed = []
-    candidates = sorted({p.parent for p in source.rglob("SKILL.md")}, key=lambda p: len(p.parts))
-    for folder in candidates:
+    candidates = {p.parent for p in source.rglob("SKILL.md") if not p.is_symlink() and p.is_file()}
+    for folder in sorted(candidates):
         if any(parent in candidates for parent in folder.parents):
             continue  # nested inside another skill
         meta = _frontmatter((folder / "SKILL.md").read_text(encoding="utf-8", errors="replace"))
@@ -129,17 +130,20 @@ def install_archive(root: Path, filename: str, data: bytes, overwrite: bool = Fa
         except zipfile.BadZipFile as exc:
             raise ValueError("upload a .zip or a SKILL.md file") from exc
         base = Path(tmp).resolve()
-        for member in archive.infolist():
-            target = (base / member.filename).resolve()
-            if base not in target.parents and target != base:
-                raise ValueError(f"unsafe path in archive: {member.filename}")
-        archive.extractall(base)
+        with archive:
+            for member in archive.infolist():
+                if stat.S_ISLNK(member.external_attr >> 16):
+                    continue
+                target = (base / member.filename).resolve()
+                if base not in target.parents and target != base:
+                    raise ValueError(f"unsafe path in archive: {member.filename}")
+                archive.extract(member, base)
         return _copy_skill_dirs(base, root, overwrite)
 
 
 def install_url(root: Path, url: str, overwrite: bool = False) -> list[str]:
     """Install from a git repository URL (optionally …/tree/<branch>/<subdir>) or a .zip URL."""
-    if not re.match(r"^(https?://|git@|ssh://)", url):
+    if not re.match(r"^(https://|git@|ssh://)", url):
         raise ValueError("use an https://, ssh:// or git@ URL")
     root.mkdir(parents=True, exist_ok=True)
     if url.lower().split("?")[0].endswith(".zip"):
@@ -159,7 +163,10 @@ def install_url(root: Path, url: str, overwrite: bool = False) -> list[str]:
                                 text=True, timeout=180)
         if result.returncode != 0:
             raise ValueError(f"git clone failed: {result.stderr.strip()[:400]}")
-        source = Path(tmp) / "repo" / subdir
+        repo = (Path(tmp) / "repo").resolve()
+        source = (repo / subdir).resolve()
+        if not source.is_relative_to(repo):
+            raise ValueError("skill folder must be inside the cloned repository")
         if not source.is_dir():
             raise ValueError(f"path {subdir!r} not found in the repository")
         return _copy_skill_dirs(source, root, overwrite)

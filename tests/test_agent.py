@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from toolloom.config import Config
 from toolloom.core.context import ContextConfig
 from toolloom.core.session import SessionStore
@@ -179,6 +181,26 @@ async def test_prune_replaces_old_tool_outputs(make_runtime, workspace, tmp_path
     await rt.aclose()
 
 
+async def test_auto_compaction_when_the_newest_message_alone_is_over_budget(
+    make_runtime, workspace, tmp_path
+):
+    """Each message is bigger than the kept tail (keep_recent_fraction of the window):
+    auto-compaction must still summarise the older turns instead of doing nothing."""
+    cfg = Config(home=tmp_path / "h3")
+    cfg.context = ContextConfig(compact_at=0.5, keep_recent_fraction=0.1, prune_at=0.99,
+                                reserve_output_tokens=0)
+    rt = make_runtime(window=3000, config=cfg)
+    rt.fake.replies = [responder()] * 20
+    live = await rt.open(workspace=workspace)
+    events = []
+    for i in range(4):
+        events += await collect(live.run(f"question {i} " + "word " * 500))  # ~600 tokens
+    assert any(e["type"] == "compaction" and e["auto"] for e in events)
+    sent = " ".join(m.content for m in rt.fake.requests[-1]["messages"])
+    assert "question 0" not in sent and "question 3" in sent
+    await rt.aclose()
+
+
 async def test_context_overflow_error_triggers_compaction_and_retry(make_runtime, workspace):
     rt = make_runtime(["a1", "a2"])
     live = await rt.open(workspace=workspace)
@@ -198,3 +220,87 @@ async def test_session_repair_closes_dangling_tool_calls(tmp_path, workspace):
     s.append(call("python", "c9", code="1"))
     loaded = store.load(s.id)
     assert loaded.messages[-1].role == "tool" and loaded.messages[-1].tool_call_id == "c9"
+
+
+@pytest.mark.parametrize("partial", [b'{"type":', b'{"text":"\xe2\x82', b'{"type":"unknown"}'])
+def test_repair_survives_repeated_loads_and_reused_call_ids(tmp_path, workspace, partial):
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(workspace)
+    for text in ("first", "second"):
+        session.append(Message(role="user", content=text))
+        session.append(call("read", "call_0", path=text))
+        if text == "first":
+            session.append(Message(role="tool", tool_call_id="call_0", content="first result"))
+    with session.path.open("ab") as fh:
+        fh.write(partial)
+    loaded = store.load(session.id)
+    assert loaded.messages[-1].is_error and loaded.messages[-1].tool_call_id == "call_0"
+    loaded.append(Message(role="user", content="after crash"))
+    assert store.load(session.id).messages == loaded.messages
+
+
+async def test_concurrent_resume_shares_a_single_session(make_runtime, workspace):
+    rt = make_runtime()
+    try:
+        session = rt.store.create(workspace)
+        a, b = await asyncio.gather(rt.open(session.id), rt.open(session.id))
+        assert a is b
+        await collect(a.run("first"))
+        assert b.session.messages == rt.store.load(session.id).messages
+    finally:
+        await rt.aclose()
+
+
+def test_store_only_opens_or_deletes_an_exact_session_id(tmp_path, workspace):
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(workspace)
+    alias = f"other/{session.id}"
+    with pytest.raises(KeyError):
+        store.load(alias)
+    store.delete(alias)
+    store.delete(f"{session.id}.missing")
+    assert store.load(session.id).id == session.id
+
+
+async def test_repeated_call_ids_keep_both_spilled_files(make_runtime, workspace):
+    rt = make_runtime(servers=[])
+    live = await rt.open(workspace=workspace)
+    live.agent.context.config.max_tool_output_chars = 40
+    try:
+        for char in "ab":
+            rt.fake.queue(call("python", "call_0", code=f"print('{char}' * 100)"), "done")
+            await collect(live.run(char))
+        outputs = workspace / ".toolloom" / "outputs"
+        assert sorted(p.read_text().strip() for p in outputs.iterdir()) == ["a" * 100, "b" * 100]
+    finally:
+        await rt.aclose()
+
+
+async def test_stop_interrupts_the_running_cell(make_runtime, workspace):
+    """Stopping a run must stop the cell in the kernel, not just the agent: the next
+    python call runs at once and the kernel's state survives (KeyboardInterrupt)."""
+    rt = make_runtime([
+        call("python", "c1", code="x = 5\nimport time; time.sleep(30)"),
+        call("python", "c2", code="print(x * 2)"),
+        "done",
+    ])
+    live = await rt.open(workspace=workspace)
+
+    async def consume():
+        async for _ in live.run("sleep"):
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(1.5)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    await collect(live.run("again"))
+    assert loop.time() - start < 10
+    result = [m for m in live.session.messages if m.tool_call_id == "c2"]
+    assert result[0].content.strip() == "10" and not result[0].is_error
+    await rt.aclose()

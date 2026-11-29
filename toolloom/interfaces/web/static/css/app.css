@@ -357,6 +357,13 @@ button.cv-more:hover { background: var(--raise-2); }
 .menu-item:hover { background: var(--raise-3); }
 .menu-item.danger, .menu-item.danger .ico { color: var(--bad); }
 .menu-item kbd { margin-left: auto; }
+.menu-desc { margin-left: auto; padding-left: 12px; font-size: 11.5px; color: var(--fg-3); white-space: nowrap; }
+.menu-check { display: grid; place-items: center; width: 14px; margin-left: auto; }
+.menu-desc + .menu-check { margin-left: 8px; }
+.menu-item .menu-check .ico { color: var(--accent-text); }
+.effort-pill .effort-dots { display: inline-flex; gap: 2px; margin-right: 2px; }
+.effort-pill .effort-dots i { width: 3px; height: 9px; border-radius: 1px; background: var(--line-2); }
+.effort-pill .effort-dots i.on { background: currentColor; }
 .menu-sep { height: 1px; background: var(--line); margin: 4px; }
 .model-picker { width: 420px; max-width: calc(100vw - 16px); display: flex; flex-direction: column; max-height: min(520px, 70vh, var(--space, 100vh)); }
 .mp-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--line); color: var(--fg-3); }

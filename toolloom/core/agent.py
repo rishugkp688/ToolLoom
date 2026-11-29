@@ -2,7 +2,7 @@
 
 Event types:
   user, text_delta, reasoning_delta, tool_call_delta, assistant, tool_start,
-  tool_result, compaction, notice, error, done
+  tool_result, compaction, notice, error, title, done
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,12 +59,14 @@ class Agent:
         config: AgentConfig | None = None,
         context: ContextConfig | None = None,
         approve: Approver | None = None,
+        effort: str | None = None,
     ) -> None:
         self.session = session
         self.gateway = gateway
         self.hub = hub
         self.system_prompt = system_prompt
         self.model = model or session.meta.get("model") or gateway.default_model
+        self.effort = effort  # reasoning effort level, None for the provider's default
         self.config = config or AgentConfig()
         self.context = ContextManager(session, gateway, context)
         self.approve = approve
@@ -75,7 +78,7 @@ class Agent:
 
     async def compact(self, focus: str | None = None) -> Event | None:
         window = await self.gateway.context_window(self.model)
-        summary = await self.context.compact(self.model, window, force=True, focus=focus)
+        summary = await self.context.compact(self.model, window, focus=focus)
         if summary is None:
             return None
         return {"type": "compaction", "summary": summary, "auto": False}
@@ -88,17 +91,18 @@ class Agent:
 
             title_task = asyncio.create_task(generate_title(self.gateway, self.model, text))
         try:
-            async for event in self._run(text, list(images or [])):
-                if event["type"] == "done" and title_task is not None:
-                    try:
-                        title = await asyncio.wait_for(asyncio.shield(title_task), 15)
-                    except (TimeoutError, Exception):  # noqa: BLE001
-                        title = None
-                    title_task = None
-                    if title:
-                        self.session.update_meta(title=title, title_source="auto")
-                        yield {"type": "title", "title": title}
-                yield event
+            async with aclosing(self._run(text, list(images or []))) as events:
+                async for event in events:
+                    if event["type"] == "done" and title_task is not None:
+                        try:
+                            title = await asyncio.wait_for(title_task, 15)
+                        except (TimeoutError, Exception):  # noqa: BLE001
+                            title = None
+                        title_task = None
+                        if title and self.session.meta.get("title_source") != "user":
+                            self.session.update_meta(title=title, title_source="auto")
+                            yield {"type": "title", "title": title}
+                    yield event
         finally:
             if title_task is not None and not title_task.done():
                 title_task.cancel()
@@ -136,24 +140,27 @@ class Agent:
             view = self.context.view()
             completion: Completion | None = None
             partial: list[str] = []
+            stream = self.gateway.stream(
+                model=self.model,
+                system=system,
+                messages=view,
+                tools=self.hub.tool_specs(),
+                max_tokens=self.config.max_output_tokens,
+                effort=self.effort,
+            )
             try:
-                async for event in self.gateway.stream(
-                    model=self.model,
-                    system=system,
-                    messages=view,
-                    tools=self.hub.tool_specs(),
-                    max_tokens=self.config.max_output_tokens,
-                ):
-                    if isinstance(event, TextDelta):
-                        partial.append(event.text)
-                        yield {"type": "text_delta", "text": event.text}
-                    elif isinstance(event, ReasoningDelta):
-                        yield {"type": "reasoning_delta", "text": event.text}
-                    elif isinstance(event, ToolCallDelta):
-                        yield {"type": "tool_call_delta", "id": event.id, "name": event.name}
-                    elif isinstance(event, Completion):
-                        completion = event
-            except asyncio.CancelledError:
+                async with _closing(stream):  # closes the HTTP stream however we leave
+                    async for event in stream:
+                        if isinstance(event, TextDelta):
+                            partial.append(event.text)
+                            yield {"type": "text_delta", "text": event.text}
+                        elif isinstance(event, ReasoningDelta):
+                            yield {"type": "reasoning_delta", "text": event.text}
+                        elif isinstance(event, ToolCallDelta):
+                            yield {"type": "tool_call_delta", "id": event.id, "name": event.name}
+                        elif isinstance(event, Completion):
+                            completion = event
+            except (asyncio.CancelledError, GeneratorExit):
                 if partial:
                     self.session.append(
                         Message(
@@ -169,7 +176,7 @@ class Agent:
                     overflow_retry = True
                     yield {"type": "notice", "text": "Context overflow — compacting and retrying."}
                     try:
-                        summary = await self.context.compact(self.model, window, force=True)
+                        summary = await self.context.compact(self.model, window)
                     except Exception as inner:  # noqa: BLE001
                         yield {"type": "error", "message": f"{exc} (compaction failed: {inner})"}
                         yield {"type": "done", "stop_reason": "error"}
@@ -190,12 +197,39 @@ class Agent:
             self.session.append(message)
             if completion.usage.context_tokens:
                 self.context.calibrate(system, view, completion.usage.context_tokens)
-            yield {
-                "type": "assistant",
-                "message": message.to_dict(),
-                "context_tokens": completion.usage.context_tokens,
-                "context_window": window,
-            }
+            answered: set[str] = set()
+            try:
+                yield {
+                    "type": "assistant",
+                    "message": message.to_dict(),
+                    "context_tokens": completion.usage.context_tokens,
+                    "context_window": window,
+                }
+                for call in message.tool_calls:
+                    yield {
+                        "type": "tool_start",
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                    result = await self._call(call)
+                    answered.add(call.id)
+                    yield result
+            except BaseException:
+                # Cancelled mid-call, or the consumer closed this generator at a yield
+                # (GeneratorExit): every tool call still gets exactly one result.
+                for pending in message.tool_calls:
+                    if pending.id not in answered:
+                        self.session.append(
+                            Message(
+                                role="tool",
+                                tool_call_id=pending.id,
+                                name=pending.name,
+                                content="[interrupted by the user]",
+                                is_error=True,
+                            )
+                        )
+                raise
 
             if not message.tool_calls:
                 if (
@@ -210,64 +244,55 @@ class Agent:
                 yield {"type": "done", "stop_reason": completion.stop_reason}
                 return
 
-            calls = list(message.tool_calls)
-            for index, call in enumerate(calls):
-                yield {
-                    "type": "tool_start",
-                    "id": call.id,
-                    "name": call.name,
-                    "arguments": call.arguments,
-                }
-                started = time.monotonic()
-                images: list[Image] = []
-                try:
-                    if self.approve is not None and not await self.approve(call):
-                        output, is_error = "The user declined this tool call.", True
-                    else:
-                        result = await self.hub.call(call.name, call.arguments)
-                        output, is_error = result.text, result.is_error
-                        images = result.images
-                except asyncio.CancelledError:
-                    for pending in calls[index:]:
-                        self.session.append(
-                            Message(
-                                role="tool",
-                                tool_call_id=pending.id,
-                                name=pending.name,
-                                content="[interrupted by the user]",
-                                is_error=True,
-                            )
-                        )
-                    raise
-                except Exception as exc:  # noqa: BLE001 - surface to the model, never crash
-                    output, is_error = f"{type(exc).__name__}: {exc}", True
-                duration_ms = int((time.monotonic() - started) * 1000)
-                content = self.context.spill(
-                    output or ("(image)" if images else "(no output)"), call.id
-                )
-                self.session.append(
-                    Message(
-                        role="tool",
-                        tool_call_id=call.id,
-                        name=call.name,
-                        content=content,
-                        images=images,
-                        is_error=is_error,
-                        duration_ms=duration_ms,
-                    )
-                )
-                yield {
-                    "type": "tool_result",
-                    "id": call.id,
-                    "name": call.name,
-                    "content": content,
-                    "images": _image_dicts(images),
-                    "is_error": is_error,
-                    "duration_ms": duration_ms,
-                }
-
         yield {"type": "notice", "text": f"Stopped after {self.config.max_steps} steps."}
         yield {"type": "done", "stop_reason": "max_steps"}
+
+    async def _call(self, call: ToolCall) -> Event:
+        """Run one tool call, record its result in the session and return the event."""
+        started = time.monotonic()
+        images: list[Image] = []
+        try:
+            if self.approve is not None and not await self.approve(call):
+                output, is_error = "The user declined this tool call.", True
+            else:
+                result = await self.hub.call(call.name, call.arguments)
+                output, is_error = result.text, result.is_error
+                images = result.images
+        except Exception as exc:  # noqa: BLE001 - surface to the model, never crash
+            output, is_error = f"{type(exc).__name__}: {exc}", True
+        duration_ms = int((time.monotonic() - started) * 1000)
+        content = self.context.spill(output or ("(image)" if images else "(no output)"), call.id)
+        self.session.append(
+            Message(
+                role="tool",
+                tool_call_id=call.id,
+                name=call.name,
+                content=content,
+                images=images,
+                is_error=is_error,
+                duration_ms=duration_ms,
+            )
+        )
+        return {
+            "type": "tool_result",
+            "id": call.id,
+            "name": call.name,
+            "content": content,
+            "images": _image_dicts(images),
+            "is_error": is_error,
+            "duration_ms": duration_ms,
+        }
+
+
+@asynccontextmanager
+async def _closing(iterator: Any) -> AsyncIterator[Any]:
+    """Like contextlib.aclosing, for iterators that may not have aclose()."""
+    try:
+        yield iterator
+    finally:
+        close = getattr(iterator, "aclose", None)
+        if close is not None:
+            await close()
 
 
 def _image_dicts(images: list[Image]) -> list[dict[str, str]]:

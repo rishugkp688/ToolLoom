@@ -15,24 +15,47 @@ Add it to `mcpServers` in `config.json` (see
 default Code Mode its tools become `mcp.<server>.<tool>()` functions in the kernel; see
 [MCP servers, through Python](skills-and-python.md#mcp-servers-through-python).
 
+When a turn is stopped during a call, ToolLoom sends the server MCP's
+`notifications/cancelled` for that request. The Python SDK's servers cancel the
+handler on their own; a server written another way should stop the work too.
+
 ## Adding an LLM provider
 
 If the backend speaks the OpenAI or Anthropic format, no code is needed: add a
 `providers` entry. For a different wire format, write an adapter in `toolloom/llm/`:
 
-1. Subclass `HttpProvider` (`llm/base.py`) to get retrying SSE requests and API-key
-   redaction in error messages.
-2. Implement `stream(model=, system=, messages=, tools=, max_tokens=)`. Translate the
-   neutral `Message` and `ToolSpec` types to the wire format, including the `images`
-   on user and tool messages (see how `llm/openai.py` and `llm/anthropic.py` do it),
-   then yield
-   `TextDelta`, `ReasoningDelta` and `ToolCallDelta` while streaming, and finish with
-   exactly one `Completion` holding the full message, `Usage` and stop reason.
-3. Implement `list_models()` returning `ModelInfo` entries; include
+1. Create `toolloom/llm/<name>.py` and subclass `HttpProvider` (`llm/base.py`) to get
+   retrying SSE requests, API-key redaction in error messages and the `efforts`
+   config override. (An API with its own SDK or signing, such as Amazon Bedrock, can
+   implement the `Provider` protocol in `llm/base.py` directly.)
+2. Implement `stream(model=, system=, messages=, tools=, max_tokens=, effort=)`.
+   Translate the neutral `Message` and `ToolSpec` types to the wire format, including
+   the `images` on user and tool messages (see how `llm/openai.py` and
+   `llm/anthropic.py` do it), then yield `TextDelta`, `ReasoningDelta` and
+   `ToolCallDelta` while streaming, and finish with exactly one `Completion` holding
+   the full message, `Usage` and stop reason.
+3. Translate `effort` (a level from `llm.types.EFFORTS`, or `None` for the
+   provider's default) to the API's own setting. The gateway has already lowered it
+   to a level the model supports.
+4. Implement `default_caps(model)` (or `capabilities(model)` without `HttpProvider`)
+   returning a `ModelCaps` with the effort levels the model accepts, lowest first,
+   or `()` for none. Interfaces show only these levels, and users can override them
+   per provider with `"efforts"` in the config.
+5. If the API needs parts of a response sent back exactly as they came (signed
+   thinking blocks, for example), store them in `Message.raw` under your format's
+   name and replay them from there, as `llm/anthropic.py` does. Nothing above the
+   gateway reads `raw`.
+6. Implement `list_models()` returning `ModelInfo` entries; include
    `context_window` when the API reports it.
-4. Raise `ProviderError` for failures, with `status` set for HTTP errors, so
+7. Raise `ProviderError` for failures, with `status` set for HTTP errors, so
    context-overflow detection and retries work.
-5. Register the class in `PROVIDER_TYPES` in `llm/gateway.py`.
+8. Register the class in `PROVIDER_TYPES` in `llm/gateway.py`. Its key is the
+   `type` used in `config.json`.
+
+A provider that fronts models of several formats composes adapters:
+`llm/commandcode.py` routes each model to the OpenAI or Anthropic adapter using the
+`supported_endpoints` from its model list, and asks the chosen adapter for the
+model's capabilities.
 
 Keep all wire-format code inside your adapter: nothing above the gateway should know
 it exists. Test it the way `tests/test_providers.py` does, against recorded payloads
@@ -70,9 +93,11 @@ asyncio.run(main())
 ```
 
 Useful methods on the `AgentSession` that `open()` returns: `run(text, images=None)`,
-`agent.steer(text, images=None)`, `agent.compact(focus)`, `set_model(model)`, `info()` and
-`kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls. Resume a
-session with `runtime.open(session_id)`.
+`agent.steer(text, images=None)`, `agent.compact(focus)`, `set_model(model)`,
+`set_effort(level)` (`None` or `"default"` for the provider's default),
+`effort_info()` (the levels the model accepts and the one actually sent), `info()`
+and `kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls and
+`effort=` to pick a level. Resume a session with `runtime.open(session_id)`.
 
 Images are `toolloom.llm.types.Image` objects; `Image.from_file(path)` loads one for
 `run()`. Events carry images as `{"media_type", "data"}` dicts with base64 data.
@@ -99,18 +124,26 @@ toolloom mcp-server -C /path/to/project     # stdio
 `toolloom agent-server` is an MCP server that runs whole agent turns. A stronger,
 pricier model (Claude Code, Codex) writes a precise brief and a cheaper model does
 the token-heavy work: reading code, running tests and scans, iterating. Only a short
-report comes back to the caller. It has two tools:
+report comes back to the caller. It has three tools:
 
-- `delegate(task, session_id?, workspace_dir?, model_id?, max_steps?)` runs the
+- `delegate(task, session_id?, workspace_dir?, model_id?, max_steps?, effort?)` runs the
   task and returns the agent's final report followed by `session_id`, status (completed,
   step limit, failed), step and token counts, and the files it wrote or edited. Pass
   `session_id` back to continue the same session; its history and kernel state are
-  kept (the 8 most recently used sessions stay warm).
+  kept (the 8 most recently used sessions stay warm). Without `workspace_dir` the
+  subagent works in the calling ToolLoom session's folder, or for other clients in
+  the server's folder; a relative `workspace_dir` is resolved against that folder.
+- `delegate_parallel(tasks, workspace_dirs?, model_id?, max_steps?, effort?)` runs independent
+  tasks at once, each in a fresh session, and returns a list of reports in task
+  order (a Python list in Code Mode, one text block per report for other clients).
 - `transcript(session_id, tail?, call_id?)` shows what a session did, with short
-  previews of tool results. `call_id` returns one call's full output, so the caller
-  can check the evidence without redoing the work.
-- `delegate_parallel(tasks, workspace_dirs?, model_id?, max_steps?)` runs independent
-  tasks at once, each in a fresh session, and returns every report.
+  previews of tool results. Pass `call_id` for the recorded text of its latest
+  matching result. For large results this includes the path to the full output in
+  the subagent's workspace.
+
+`effort` (`low` … `max`, or `default` for the provider's) sets the reasoning effort
+and stays with the session for later turns; `low` keeps simple delegations cheap and
+fast. `toolloom agent-server -e <level>` sets the server's default.
 
 Subagents get an extra system prompt: work autonomously, finish with a short report
 containing evidence, and state plainly what wasn't done or verified.
@@ -140,9 +173,12 @@ subagents through Code Mode, as `mcp.toolloom.delegate(...)`:
 {"mcpServers": {"toolloom": {"command": "toolloom", "args": ["agent-server"], "timeout": 0}}}
 ```
 
-`"timeout": 0` turns off ToolLoom's default 300 s limit for one call. A shared server
-starts in the folder ToolLoom was launched from, so pass `workspace_dir` (an absolute
-path) when a session works somewhere else.
+`"timeout": 0` turns off ToolLoom's default 300 s limit for one call. Stopping the
+parent's turn cancels a running `delegate`: the subagent's turn stops and its
+transcript records the interrupted call. One server is shared by every session, and
+each call carries the calling session's folder (see
+[Tools and Code Mode](architecture.md#tools-and-code-mode)), so a delegation works
+where the caller does without passing `workspace_dir`.
 
 **Limits.** Each agent server exports `TOOLLOOM_DEPTH` + 1 to everything it starts.
 A server at `TOOLLOOM_MAX_DEPTH` (default 2) refuses `delegate`, so nesting can't

@@ -48,9 +48,11 @@ class FakeProvider:
         messages: list[Message],
         tools: list[ToolSpec],
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         self.requests.append(
-            {"model": model, "system": system, "messages": list(messages), "tools": tools}
+            {"model": model, "system": system, "messages": list(messages), "tools": tools,
+             "effort": effort}
         )
         if self.replies:
             reply = self.replies.pop(0)

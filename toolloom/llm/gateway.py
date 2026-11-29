@@ -13,32 +13,15 @@ from typing import Any
 
 from .anthropic import AnthropicProvider
 from .base import Provider
+from .commandcode import CommandCodeProvider
 from .openai import OpenAIProvider
-from .types import Message, ModelInfo, ProviderError, StreamEvent, ToolSpec
+from .types import EFFORTS, Message, ModelCaps, ModelInfo, ProviderError, StreamEvent, ToolSpec
 
 DEFAULT_CONTEXT_WINDOW = 128_000
 
 
-class CommandCodeProvider:
-    """Command Code Provider API: Claude models speak /messages, others /chat/completions."""
-
-    def __init__(self, *, name: str, base_url: str, api_key: str | None, headers=None):
-        self.name = name
-        self.openai = OpenAIProvider(name=name, base_url=base_url, api_key=api_key, headers=headers)
-        self.anthropic = AnthropicProvider(
-            name=name, base_url=base_url, api_key=api_key, headers=headers
-        )
-
-    def _pick(self, model: str):
-        return self.anthropic if "claude" in model.lower() else self.openai
-
-    def stream(self, *, model: str, **kwargs: Any) -> AsyncIterator[StreamEvent]:
-        return self._pick(model).stream(model=model, **kwargs)
-
-    async def list_models(self) -> list[ModelInfo]:
-        return await self.openai.list_models()
-
-
+# Provider "type" names in config.json -> adapter classes. A new backend is one module
+# in this package plus one line here (see the Provider protocol in base.py).
 PROVIDER_TYPES = {
     "openai": OpenAIProvider,
     "anthropic": AnthropicProvider,
@@ -53,8 +36,11 @@ def build_provider(name: str, spec: dict[str, Any]) -> Provider:
     api_key = spec.get("api_key")
     if not api_key and spec.get("api_key_env"):
         api_key = os.environ.get(spec["api_key_env"])
+    kwargs: dict[str, Any] = {"headers": spec.get("headers")}
+    if "efforts" in spec:  # the levels this provider's models accept, overriding the adapter
+        kwargs["efforts"] = list(spec["efforts"] or [])
     return PROVIDER_TYPES[kind](
-        name=name, base_url=spec["base_url"], api_key=api_key, headers=spec.get("headers")
+        name=name, base_url=spec["base_url"], api_key=api_key, **kwargs
     )
 
 
@@ -72,7 +58,8 @@ class Gateway:
         self.providers = providers
         self.default_provider = default_provider
         self.default_model = default_model
-        self._windows = dict(context_windows or {})
+        # keyed by "provider:model", so "x" and "<default provider>:x" are the same model
+        self._windows = {self._key(r): w for r, w in (context_windows or {}).items()}
         self._catalogue: dict[str, list[ModelInfo]] = {}
 
     def resolve(self, ref: str | None) -> tuple[Provider, str]:
@@ -82,6 +69,13 @@ class Gateway:
             return self.providers[head], tail
         return self.providers[self.default_provider], ref
 
+    def _key(self, ref: str | None) -> str:
+        ref = ref or self.default_model
+        head, sep, tail = ref.partition(":")
+        if sep and head in self.providers:
+            return ref
+        return f"{self.default_provider}:{ref}"
+
     def stream(
         self,
         *,
@@ -90,11 +84,21 @@ class Gateway:
         messages: list[Message],
         tools: list[ToolSpec],
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         provider, model_id = self.resolve(model)
+        # Command Code can discover a different adapter while opening its first stream.
+        if not isinstance(provider, CommandCodeProvider):
+            effort = _caps(provider, model_id).clamp(effort)
+        kwargs: dict[str, Any] = {"effort": effort} if effort else {}  # old adapters lack it
         return provider.stream(
-            model=model_id, system=system, messages=messages, tools=tools, max_tokens=max_tokens
+            model=model_id, system=system, messages=messages, tools=tools,
+            max_tokens=max_tokens, **kwargs,
         )
+
+    def capabilities(self, ref: str | None) -> ModelCaps:
+        provider, model_id = self.resolve(ref)
+        return _caps(provider, model_id)
 
     async def list_models(self, refresh: bool = False) -> list[ModelInfo]:
         async def fetch(name: str, provider: Provider) -> None:
@@ -109,26 +113,32 @@ class Gateway:
         for name, models in self._catalogue.items():
             for m in models:
                 ref = m.id if name == self.default_provider else f"{name}:{m.id}"
+                caps = _caps(self.providers[name], m.id)
                 out.append(
-                    ModelInfo(id=ref, provider=name, context_window=m.context_window, label=m.label)
+                    ModelInfo(id=ref, provider=name, context_window=m.context_window,
+                              label=m.label, efforts=caps.efforts)
                 )
         return out
 
     async def context_window(self, ref: str | None) -> int:
-        ref = ref or self.default_model
-        if ref in self._windows:
-            return self._windows[ref]
+        key = self._key(ref)
+        if key in self._windows:
+            return self._windows[key]
         provider, model_id = self.resolve(ref)
         await self.list_models()
         for m in self._catalogue.get(provider.name, []):
             if m.id == model_id and m.context_window:
-                self._windows[ref] = m.context_window
+                self._windows[key] = m.context_window
                 return m.context_window
         return DEFAULT_CONTEXT_WINDOW
 
     async def aclose(self) -> None:
         for p in self.providers.values():
-            for inner in (p, getattr(p, "openai", None), getattr(p, "anthropic", None)):
-                close = getattr(inner, "aclose", None)
-                if close:
-                    await close()
+            close = getattr(p, "aclose", None)
+            if close:
+                await close()
+
+
+def _caps(provider: Provider, model: str) -> ModelCaps:
+    get = getattr(provider, "capabilities", None)  # adapters written before it existed
+    return get(model) if get else ModelCaps(efforts=EFFORTS)

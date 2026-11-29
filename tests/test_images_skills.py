@@ -88,6 +88,45 @@ def test_anthropic_images_in_user_blocks_and_tool_results():
 # -- tools -----------------------------------------------------------------------------------
 
 
+async def test_new_toolbox_directory_is_importable_in_a_running_kernel(make_runtime, workspace):
+    rt = make_runtime(servers=[])
+    live = await rt.open(workspace=workspace)
+    try:
+        name = "toolloom_example_jira"
+        result, failed = await live.kernel.execute(
+            f"import importlib.util\nimportlib.util.find_spec('{name}') is None"
+        )
+        assert not failed and result.strip() == "True"
+        written = await live.hub.call("write", {
+            "path": f".toolloom/tools/{name}.py", "content": "def keys():\n    return ['DOC-1']\n",
+        })
+        assert not written.is_error
+        assert f"import {name}" in live.system_prompt()
+        result, failed = await live.kernel.execute(f"import {name}\n{name}.keys()")
+        assert not failed and result.strip() == "['DOC-1']", result
+    finally:
+        await rt.aclose()
+
+
+async def test_project_skill_uses_workspace_after_chdir(make_runtime, workspace):
+    rt = make_runtime(servers=[])
+    live = await rt.open(workspace=workspace)
+    (workspace / "subdir").mkdir()
+    try:
+        out, failed = await live.kernel.execute(
+            "import os\nos.chdir('subdir')\n"
+            "save_skill('where', 'Show cwd', 'Run where.py', scope='project', "
+            "files={'where.py': 'import os; print(os.getcwd())'})\n"
+            "skill('where').run('where.py', quiet=True).out.strip() == ROOT"
+        )
+        assert not failed and out.rstrip().endswith("True"), out
+        assert "where" in [s.name for s in live.skills()]
+        out, failed = await live.kernel.execute("bg('echo ready', name='ready').wait_for('ready')")
+        assert not failed and (workspace / ".toolloom" / "bg" / "ready.log").exists(), out
+    finally:
+        await rt.aclose()
+
+
 async def test_read_tool_returns_an_image(make_runtime, workspace):
     (workspace / "dot.png").write_bytes(PNG)
     rt = make_runtime(servers=[])

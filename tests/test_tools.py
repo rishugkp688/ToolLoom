@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import anyio
+
 from toolloom.tools.builtin import create_server
 from toolloom.tools.hub import ServerSpec, ToolHub
 from toolloom.tools.kernel import Kernel
@@ -116,6 +118,31 @@ async def test_kernel_cancel_interrupts_but_keeps_state(workspace):
         await k.close()
 
 
+async def test_kernel_holds_lock_until_interrupt_finishes(workspace):
+    """An anyio cancel scope (how the MCP server cancels a request) re-cancels every
+    await; the next cell must still wait for the interrupt and keep kernel state."""
+    k = Kernel(workspace)
+    try:
+        await k.execute("keep = 41")
+        slow = ("import time\ntry:\n    time.sleep(30)\n"
+                "except KeyboardInterrupt:\n    time.sleep(1)\n    raise")
+        scopes: list[anyio.CancelScope] = []
+
+        async def run():
+            with anyio.CancelScope() as scope:
+                scopes.append(scope)
+                await k.execute(slow)
+
+        task = asyncio.create_task(run())
+        await asyncio.sleep(1.0)
+        scopes[0].cancel()
+        await task
+        out, failed = await k.execute("keep + 1")
+        assert out == "42\n" and not failed
+    finally:
+        await k.close()
+
+
 async def test_code_mode_calls_mcp_tools_from_python(workspace):
     hub, kernel = await make_hub(workspace)
     try:
@@ -167,3 +194,31 @@ async def test_stdio_mcp_server_connection(workspace, tmp_path):
         assert out.text == "HEY"
     finally:
         await hub.close()
+
+
+async def test_sh_timeout_returns_partial_output_and_kills_the_tree(workspace):
+    """A sh() timeout (or the kernel being killed) stops the command and everything it
+    started; sh() returns a failed result with the output so far instead of raising."""
+    import subprocess
+
+    def alive(tag: str) -> bool:
+        return subprocess.run(["pgrep", "-f", tag], capture_output=True).returncode == 0
+
+    k = Kernel(workspace)
+    try:
+        out, failed = await k.execute(
+            "r = sh('echo partial; sleep 7.31; echo late', timeout=1)\nprint(r.ok)"
+        )
+        assert not failed
+        assert "partial" in out and "timed out after 1s" in out and "late" not in out
+        assert out.strip().endswith("False")
+        await asyncio.sleep(0.2)
+        assert not alive("sleep 7.31")
+
+        out, failed = await k.execute("sh('sleep 7.32; echo x')", timeout=1)
+        assert failed and "timed out" in out
+        await asyncio.sleep(0.2)
+        assert not alive("sleep 7.32")  # killed with the kernel, though in its own group
+        assert not list(k._tmp.glob("sh-*"))
+    finally:
+        await k.close()

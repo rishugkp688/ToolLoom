@@ -19,12 +19,13 @@ train people to click "allow".
 
 These protections are always on because they cost nothing in daily use:
 
-- **The web UI only listens on `127.0.0.1`** unless you pass `--host`, and it prints
-  a warning when you do.
+- **The web UI binds to `127.0.0.1` by default.** You can change the address with
+  `--host`, `TOOLLOOM_HOST` or the `host` config setting. A non-loopback address
+  produces a startup warning.
 - **Requests from other websites are refused.** The server checks the `Host` header
-  (blocking DNS-rebinding attacks) and the `Origin` header (blocking cross-site
-  requests), and requires `application/json` for writes. A web page you visit cannot
-  drive your agent.
+  when bound to localhost (blocking DNS-rebinding attacks) and always checks the
+  `Origin` header when present, and requires `application/json` for POST, PUT and
+  PATCH requests.
 - **API keys are hidden in provider errors** before they reach the screen or the
   transcript.
 - **Installed skills can't bring symlinks.** Installing a skill from a zip or a git

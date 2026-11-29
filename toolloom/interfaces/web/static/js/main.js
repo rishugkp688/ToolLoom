@@ -23,7 +23,7 @@ class App {
     this.models = [];
     this.sessions = [];
     this.session = null;       // full info of the open session
-    this.draft = null;         // {workspace, model} when no session is open
+    this.draft = null;         // {workspace, model, effort} when no session is open
     this.turn = null;          // live TurnView
     this.es = null;
     this.seq = 0;
@@ -50,8 +50,8 @@ class App {
     matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => this.setTheme(prefs.get("theme", "system"), false));
 
     this.config = await get("/api/config");
-    this.draft = { workspace: prefs.get("recentWorkspaces", [])[0] || this.config.workspace, model: this.defaultModel() };
-    get("/api/models").then((m) => { this.models = m; }).catch(() => toast("Could not load the model list", "warn"));
+    this.draft = { workspace: prefs.get("recentWorkspaces", [])[0] || this.config.workspace, model: this.defaultModel(), effort: this.config.effort ?? null };
+    get("/api/models").then((m) => { this.models = m; this.paintEffort(); }).catch(() => toast("Could not load the model list", "warn"));
     await this.loadSessions();
     const target = location.hash.slice(1) || prefs.get("lastSession");
     if (target && this.sessions.some((s) => s.id === target)) await this.openSession(target);
@@ -93,6 +93,7 @@ class App {
     $("#tb-title").onclick = () => this.renameInline();
     $("#tb-workspace").onclick = () => this.session ? (this.togglePanel(true), this.panel.show("files")) : this.chooseWorkspace();
     $("#model-pill").onclick = (e) => this.pickModel(e.currentTarget, (id) => this.setModel(id), this.currentModel());
+    $("#effort-pill").onclick = (e) => this.pickEffort(e.currentTarget);
     $("#session-filter").addEventListener("input", () => this.renderSessions());
     $("#jump").onclick = () => this.scrollBottom(true);
   }
@@ -237,7 +238,11 @@ class App {
     this.turn = null;
     this.running = false;
     this.ctxUsed = 0;
-    this.draft = { workspace: workspace || this.draft?.workspace || this.config.workspace, model: this.draft?.model || this.defaultModel() };
+    this.draft = {
+      workspace: workspace || this.draft?.workspace || this.config.workspace,
+      model: this.draft?.model || this.defaultModel(),
+      effort: this.draft ? this.draft.effort : this.config.effort ?? null,
+    };
     history.replaceState(null, "", location.pathname);
     prefs.set("lastSession", null);
     this.thread.replaceChildren(this.hero());
@@ -281,7 +286,7 @@ class App {
 
   async ensureSession() {
     if (this.session) return this.session.id;
-    const info = await post("/api/sessions", { workspace: this.draft.workspace, model: this.draft.model });
+    const info = await post("/api/sessions", { workspace: this.draft.workspace, model: this.draft.model, effort: this.draft.effort });
     rememberWorkspace(info.workspace);
     await this.openSession(info.id, { keepThread: true });
     return info.id;
@@ -332,6 +337,7 @@ class App {
   // ------------------------------------------------------------ topbar
 
   currentModel() { return this.session ? this.session.model : this.draft?.model; }
+  currentEffort() { return (this.session ? this.session.effort : this.draft?.effort) || null; }
 
   paintTopbar() {
     const s = this.session;
@@ -344,6 +350,7 @@ class App {
     br.hidden = !(s && s.git_branch);
     if (s && s.git_branch) br.replaceChildren(ico("gitBranch", 12), h("span", { text: s.git_branch }));
     $("#model-pill").innerHTML = `<span>${shortName(this.currentModel())}</span>` + icon("chevronDown", 12);
+    this.paintEffort();
     this.paintCtx();
     $("#composer-foot").textContent = "";
   }
@@ -379,13 +386,75 @@ class App {
     openModelPicker(anchor, this.models, selected, onSelect);
   }
 
+  // Levels the current model accepts (from the server), else every level.
+  supportedEfforts() {
+    if (Array.isArray(this.session?.efforts)) return this.session.efforts;
+    const model = this.models.find((m) => m.id === this.currentModel());
+    if (Array.isArray(model?.efforts)) return model.efforts;
+    return this.config.efforts || [];
+  }
+
+  // The level actually sent: the chosen one if supported, else the nearest one below.
+  effectiveEffort() {
+    const all = this.config.efforts || [], levels = this.supportedEfforts(), want = this.currentEffort();
+    if (!want || !levels.length) return null;
+    if (levels.includes(want)) return want;
+    const below = levels.filter((l) => all.indexOf(l) <= all.indexOf(want));
+    return below.length ? below[below.length - 1] : levels[0];
+  }
+
+  paintEffort() {
+    const all = this.config.efforts || [];
+    const levels = this.supportedEfforts(), want = this.currentEffort(), sent = this.effectiveEffort();
+    const pill = $("#effort-pill");
+    pill.hidden = !levels.length && !want; // this model has no effort setting
+    const rank = sent ? all.indexOf(sent) + 1 : 0;
+    const dots = all.map((_, i) => `<i class="${i < rank ? "on" : ""}"></i>`).join("");
+    pill.innerHTML = `<span class="effort-dots">${dots}</span><span>${sent || "effort"}</span>` + icon("chevronDown", 12);
+    pill.title = !levels.length ? "This model has no reasoning-effort setting."
+      : want && sent !== want ? `Reasoning effort: ${want} isn't available for this model, so ${sent} is sent.`
+      : sent ? `Reasoning effort: ${sent}. Higher thinks longer and costs more.`
+      : "Reasoning effort: the provider's default. Click to choose a level.";
+  }
+
+  pickEffort(anchor) {
+    const current = this.currentEffort(), levels = this.supportedEfforts();
+    const notes = { low: "fastest, cheapest", medium: "balanced", high: "thorough", xhigh: "coding and agents", max: "hardest problems" };
+    if (!levels.length) return toast("This model has no reasoning-effort setting", "warn");
+    menu(anchor, [
+      { label: "Default", desc: "provider decides", checked: !current, run: () => this.setEffort(null) },
+      "-",
+      ...levels.map((level) => ({
+        label: level, desc: notes[level] || "", checked: this.effectiveEffort() === level && !!current,
+        run: () => this.setEffort(level),
+      })),
+    ], { align: "left" });
+  }
+
+  async setEffort(level) {
+    level = level ? String(level).toLowerCase() : null;
+    if (level && !(this.config.efforts || []).includes(level)) {
+      return toast(`Effort must be default or one of: ${(this.config.efforts || []).join(", ")}`, "error");
+    }
+    if (this.session) {
+      let res;
+      try { res = await post(`/api/sessions/${this.session.id}/effort`, { effort: level }); } catch (err) { return toast(err.message, "error"); }
+      Object.assign(this.session, { effort: level, efforts: res.efforts, effective_effort: res.effective_effort });
+    } else this.draft.effort = level;
+    this.paintTopbar();
+    const sent = this.effectiveEffort();
+    toast(!level ? "Effort: provider default"
+      : sent !== level ? `Effort: ${level} isn't available for this model; sending ${sent || "nothing"}`
+      : `Effort: ${level}${this.running ? " (from the next step)" : ""}`);
+  }
+
   async setModel(id) {
     rememberModel(id);
     if (this.session) {
       try { await post(`/api/sessions/${this.session.id}/model`, { model: id }); } catch (err) { return toast(err.message, "error"); }
       this.session.model = id;
       const info = await get(`/api/sessions/${this.session.id}`);
-      this.session.context_window = info.context_window;
+      Object.assign(this.session, { context_window: info.context_window, efforts: info.efforts, effective_effort: info.effective_effort });
     } else this.draft.model = id;
     this.paintTopbar();
     toast(`Model: ${shortName(id)}`);
@@ -558,7 +627,7 @@ class App {
 
   async exportSession(id) {
     const info = id === this.session?.id ? this.session : await get(`/api/sessions/${id}`);
-    const lines = [`# ${info.title || "ToolLoom session"}`, "", `- Workspace: \`${info.workspace}\``, `- Model: \`${info.model}\``, ""];
+    const lines = [`# ${info.title || "ToolLoom session"}`, "", `- Workspace: \`${info.workspace}\``, `- Model: \`${info.model}\``, `- Effort: ${info.effective_effort || "default"}`, ""];
     for (const m of info.messages) {
       if (m.role === "user") lines.push("## You", "", m.content || "", "");
       else if (m.role === "assistant") {
@@ -582,6 +651,7 @@ class App {
     return [
       { name: "/compact", desc: "Summarise older history now", icon: "layers", run: (arg) => this.compact(arg) },
       { name: "/model", desc: "Switch model", icon: "cpu", run: () => this.pickModel($("#model-pill"), (id) => this.setModel(id), this.currentModel()) },
+      { name: "/effort", desc: "Set reasoning effort (low … max)", icon: "zap", run: (arg) => (arg ? this.setEffort(arg === "default" ? null : arg) : this.pickEffort($("#effort-pill"))) },
       { name: "/new", desc: "Start a new session", icon: "plus", run: () => this.showDraft() },
       { name: "/folder", desc: "Choose a workspace for a new session", icon: "folder", run: () => this.chooseWorkspace() },
       { name: "/changes", desc: "Show files changed in this session", icon: "diff", run: () => { this.togglePanel(true); this.panel.show("changes"); } },
@@ -599,6 +669,7 @@ class App {
       { label: "New session", icon: "plus", hint: `${modKey} ⇧ O`, run: () => this.showDraft() },
       { label: "New session in folder…", icon: "folder", keywords: "workspace open", run: () => this.chooseWorkspace() },
       { label: "Switch model…", icon: "cpu", run: () => this.pickModel($("#model-pill"), (id) => this.setModel(id), this.currentModel()) },
+      { label: "Set reasoning effort…", icon: "zap", keywords: "thinking reasoning effort", run: () => this.pickEffort($("#effort-pill")) },
       { label: "Add MCP server…", icon: "plug", keywords: "mcp server connect", run: () => this.openSettings("mcp") },
       { label: "Show changes", icon: "diff", keywords: "diff git", run: () => { this.togglePanel(true); this.panel.show("changes"); } },
       { label: "Browse files", icon: "folderOpen", run: () => { this.togglePanel(true); this.panel.show("files"); } },

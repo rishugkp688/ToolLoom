@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import aclosing
 from pathlib import Path
 
 from ..config import Config
@@ -27,6 +28,7 @@ HELP = """\
 /resume <id>         switch to a session
 /model [id]          show or set the model (provider:model for non-default providers)
 /models              list available models
+/effort [level]      show or set the reasoning effort: default, low, medium, high, xhigh, max
 /compact [focus]     summarise older history now
 /tools               MCP servers and tools
 /skills              discovered skills and saved toolbox modules
@@ -35,14 +37,21 @@ HELP = """\
 
 class CLI:
     def __init__(
-        self, runtime: Runtime, *, workspace: Path, model: str | None, confirm: bool
+        self,
+        runtime: Runtime,
+        *,
+        workspace: Path,
+        model: str | None,
+        confirm: bool,
+        effort: str | None = None,
     ) -> None:
         self.runtime = runtime
         self.workspace = workspace
         self.model = model
+        self.effort = effort  # set with -e or /effort; None keeps the session's own
         self.confirm = confirm
         self.live: AgentSession | None = None
-        self.failed = False  # the last turn ended in an error (sets the -p exit code)
+        self.failed = False  # the last turn failed or stopped early (sets the -p exit code)
 
     async def approve(self, call: ToolCall) -> bool:
         if call.name == "read":
@@ -53,17 +62,23 @@ class CLI:
             flush=True,
         )
         answer = await asyncio.to_thread(sys.stdin.readline)
-        return answer.strip().lower() in ("", "y", "yes")
+        return bool(answer) and answer.strip().lower() in ("", "y", "yes")
 
     async def open(self, session_id: str | None = None) -> None:
-        if self.live:
-            await self.runtime.close_session(self.live.id)
+        old = self.live
+        if old and session_id == old.id:
+            return
+        # Open first: if the id is unknown (KeyError), the current session stays usable.
         self.live = await self.runtime.open(
             session_id,
             workspace=self.workspace,
             model=self.model,
             approve=self.approve if self.confirm else None,
         )
+        if self.effort:  # "default" clears a resumed session's level
+            self.live.set_effort(self.effort)
+        if old:
+            await self.runtime.close_session(old.id)
         failing = [s for s in self.live.hub.summary() if s["error"]]
         for s in failing:
             print(_c(RED, f"MCP server {s['name']} failed: {s['error']}"))
@@ -72,40 +87,41 @@ class CLI:
         assert self.live
         final, in_text, in_reason = "", False, False
         self.failed = False
-        async for ev in self.live.run(text, images):
-            kind = ev["type"]
-            if kind == "text_delta":
-                if in_reason:
-                    print()
-                    in_reason = False
-                print(ev["text"], end="", flush=True)
-                in_text = True
-            elif kind == "reasoning_delta":
-                print(_c(DIM, ev["text"]), end="", flush=True)
-                in_reason = True
-            elif kind == "assistant":
-                if in_text or in_reason:
-                    print()
-                in_text = in_reason = False
-                final = ev["message"].get("content", "")
-            elif kind == "tool_start":
-                print(_c(CYAN, f"● {ev['name']} ") + describe_call(ev["name"], ev["arguments"]))
-            elif kind == "tool_result":
-                color = RED if ev["is_error"] else DIM
-                body = preview(ev["content"], 8 if ev["is_error"] else 4)
-                if ev.get("images"):
-                    body += f"\n[{len(ev['images'])} image(s) shown to the model]"
-                print(_c(color, "\n".join("  │ " + line for line in body.splitlines())))
-            elif kind == "compaction":
-                print(_c(YELLOW, "↻ context compacted"))
-            elif kind == "notice":
-                print(_c(YELLOW, f"· {ev['text']}"))
-            elif kind == "error":
-                print(_c(RED, f"✗ {ev['message']}"))
-            elif kind == "done":
-                self.failed = ev["stop_reason"] == "error"
-                if ev["stop_reason"] not in ("end_turn", "stop_sequence"):
-                    print(_c(DIM, f"[stopped: {ev['stop_reason']}]"))
+        async with aclosing(self.live.run(text, images)) as events:
+            async for ev in events:
+                kind = ev["type"]
+                if kind == "text_delta":
+                    if in_reason:
+                        print()
+                        in_reason = False
+                    print(ev["text"], end="", flush=True)
+                    in_text = True
+                elif kind == "reasoning_delta":
+                    print(_c(DIM, ev["text"]), end="", flush=True)
+                    in_reason = True
+                elif kind == "assistant":
+                    if in_text or in_reason:
+                        print()
+                    in_text = in_reason = False
+                    final = ev["message"].get("content", "")
+                elif kind == "tool_start":
+                    print(_c(CYAN, f"● {ev['name']} ") + describe_call(ev["name"], ev["arguments"]))
+                elif kind == "tool_result":
+                    color = RED if ev["is_error"] else DIM
+                    body = preview(ev["content"], 8 if ev["is_error"] else 4)
+                    if ev.get("images"):
+                        body += f"\n[{len(ev['images'])} image(s) shown to the model]"
+                    print(_c(color, "\n".join("  │ " + line for line in body.splitlines())))
+                elif kind == "compaction":
+                    print(_c(YELLOW, "↻ context compacted"))
+                elif kind == "notice":
+                    print(_c(YELLOW, f"· {ev['text']}"))
+                elif kind == "error":
+                    print(_c(RED, f"✗ {ev['message']}"))
+                elif kind == "done":
+                    self.failed = ev["stop_reason"] not in ("end_turn", "stop_sequence")
+                    if self.failed:
+                        print(_c(DIM, f"[stopped: {ev['stop_reason']}]"))
         return final
 
     async def command(self, line: str) -> bool:
@@ -142,6 +158,19 @@ class CLI:
                 self.model = arg
                 live.set_model(arg)
             print(f"model: {live.agent.model}")
+        elif cmd == "effort":
+            if arg:
+                try:
+                    live.set_effort(arg)
+                    self.effort = arg
+                except ValueError as exc:
+                    print(_c(RED, str(exc)))
+            await rt.gateway.context_window(live.agent.model)  # loads the model list
+            info = live.effort_info()
+            sent = info["effective_effort"]
+            note = f" (sent as {sent})" if live.agent.effort and sent != live.agent.effort else ""
+            levels = ", ".join(info["efforts"]) or "none: this model has no effort setting"
+            print(f"effort: {live.agent.effort or 'default'}{note}  · {live.agent.model}: {levels}")
         elif cmd == "models":
             for m in await rt.gateway.list_models():
                 window = f"  {m.context_window:,} ctx" if m.context_window else ""
@@ -191,6 +220,7 @@ def run_cli(
     resume: str | None,
     confirm: bool,
     images: list[Path] | None = None,
+    effort: str | None = None,
 ) -> int:
     try:
         import readline  # noqa: F401 - line editing and history
@@ -198,9 +228,13 @@ def run_cli(
         pass
     with asyncio.Runner() as runner:
         runtime = Runtime(config)
-        cli = CLI(runtime, workspace=workspace, model=model, confirm=confirm)
+        cli = CLI(runtime, workspace=workspace, model=model, confirm=confirm, effort=effort)
         try:
-            runner.run(cli.open(resume))
+            try:
+                runner.run(cli.open(resume))
+            except KeyError:
+                print(_c(RED, f"no session {resume}"), file=sys.stderr)
+                return 2
             if prompt is not None:
                 try:
                     attached = [Image.from_file(p) for p in images or []]
@@ -212,7 +246,8 @@ def run_cli(
                 except KeyboardInterrupt:
                     return 130
                 return 1 if cli.failed else 0
-            print(_c(DIM, f"ToolLoom · {cli.live.agent.model} · {workspace} · /help"))
+            effort_label = f" · effort {cli.live.agent.effort}" if cli.live.agent.effort else ""
+            print(_c(DIM, f"ToolLoom · {cli.live.agent.model}{effort_label} · {workspace} · /help"))
             interrupted = False
             while True:
                 try:

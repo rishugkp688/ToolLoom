@@ -193,7 +193,10 @@ export function menu(anchor, items, { align = "right" } = {}) {
   closeMenu();
   const m = h("div.menu", items.map((it) => it === "-" ? h("div.menu-sep")
     : h("button.menu-item", { class: it.danger ? "danger" : "", onclick: (e) => { e.stopPropagation(); closeMenu(); it.run(); } },
-      it.icon ? ico(it.icon, 15) : null, h("span", { text: it.label }), it.hint ? h("kbd", { text: it.hint }) : null)));
+      it.icon ? ico(it.icon, 15) : null, h("span", { text: it.label }),
+      it.desc ? h("span.menu-desc", { text: it.desc }) : null,
+      it.hint ? h("kbd", { text: it.hint }) : null,
+      it.checked !== undefined ? h("span.menu-check", it.checked ? ico("check", 14) : null) : null)));
   floatingHost(anchor).append(m);
   placeNear(m, anchor, { align });
   openMenu = m;

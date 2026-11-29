@@ -26,6 +26,7 @@ from typing import Any
 
 from .core.agent import AgentConfig
 from .core.context import ContextConfig
+from .llm.types import check_effort
 
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     "commandcode": {
@@ -41,8 +42,10 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
 class Config:
     home: Path
     model: str = "deepseek/deepseek-v4-flash"
+    effort: str | None = None  # default reasoning effort for new sessions (None: provider's)
     default_provider: str = "commandcode"
     providers: dict[str, dict[str, Any]] = field(default_factory=lambda: dict(DEFAULT_PROVIDERS))
+    # Global servers. Runtime overlays each session's project config when it opens.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     context: ContextConfig = field(default_factory=ContextConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
@@ -77,27 +80,38 @@ def _load_dotenv(paths: list[Path]) -> None:
 
 
 def load_config(workspace: Path | None = None) -> Config:
-    home = Path(os.environ.get("TOOLLOOM_HOME", Path.home() / ".toolloom")).expanduser()
     workspace = Path(workspace or os.getcwd())
-    _load_dotenv([workspace / ".env", Path.cwd() / ".env", home / ".env"])
+    _load_dotenv([workspace / ".env", Path.cwd() / ".env"])
+    home = Path(os.environ.get("TOOLLOOM_HOME", Path.home() / ".toolloom")).expanduser().resolve()
+    _load_dotenv([home / ".env"])
 
-    merged: dict[str, Any] = {}
-    for layer in (
-        _read_json(home / "config.json"),
-        _read_json(workspace / ".toolloom" / "config.json"),
-    ):
+    merged: dict[str, Any] = {"providers": {n: dict(p) for n, p in DEFAULT_PROVIDERS.items()}}
+    global_config = _read_json(home / "config.json")
+    for layer in (global_config, _read_json(workspace / ".toolloom" / "config.json")):
         for key, value in layer.items():
-            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            if key == "providers" and isinstance(value, dict):
+                # per provider, so {"commandcode": {"efforts": [...]}} adds to the
+                # built-in entry instead of replacing its type and base_url
+                for name, spec in value.items():
+                    base = merged["providers"].get(name, {})
+                    merged["providers"][name] = (
+                        {**base, **spec} if isinstance(spec, dict) else spec
+                    )
+            elif isinstance(value, dict) and isinstance(merged.get(key), dict):
                 merged[key] = {**merged[key], **value}
             else:
                 merged[key] = value
 
     cfg = Config(home=home)
-    cfg.providers = {**DEFAULT_PROVIDERS, **merged.get("providers", {})}
-    cfg.mcp_servers = merged.get("mcpServers", merged.get("mcp_servers", {}))
+    cfg.providers = merged["providers"]
+    cfg.mcp_servers = global_config.get("mcpServers", global_config.get("mcp_servers", {}))
     for key in ("model", "default_provider", "python", "system_prompt_extra", "host", "port"):
         if key in merged:
             setattr(cfg, key, merged[key])
+    try:
+        cfg.effort = check_effort(os.environ.get("TOOLLOOM_EFFORT") or merged.get("effort"))
+    except ValueError as exc:
+        raise SystemExit(f"Invalid effort setting: {exc}") from exc
     cfg.context_windows = merged.get("context_windows", {})
     for key, value in merged.get("context", {}).items():
         if hasattr(cfg.context, key):
@@ -117,5 +131,7 @@ def load_config(workspace: Path | None = None) -> Config:
     cfg.host = env.get("TOOLLOOM_HOST", cfg.host)
     cfg.port = int(env.get("TOOLLOOM_PORT", cfg.port))
     if env.get("MODEL_CONTEXT_WINDOW"):
-        cfg.context_windows.setdefault(cfg.model, int(env["MODEL_CONTEXT_WINDOW"]))
+        # Reinsert last so the env override also wins over a provider-qualified alias.
+        cfg.context_windows.pop(cfg.model, None)
+        cfg.context_windows[cfg.model] = int(env["MODEL_CONTEXT_WINDOW"])
     return cfg

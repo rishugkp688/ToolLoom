@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from toolloom.interfaces.mcp_agent import SUBAGENT_PROMPT, create_agent_server
@@ -67,6 +69,22 @@ async def test_delegate_step_limit_and_depth(make_runtime, workspace):
             assert result.isError and "depth limit" in _text(result)
 
 
+async def test_report_and_transcript_distinguish_failed_edits_and_reused_ids(make_runtime, workspace):
+    rt = make_runtime([
+        call("write", "call_0", path="saved.txt", content="ok"),
+        call("edit", "call_0", path="missing.txt", old_string="a", new_string="b"), "done",
+    ])
+    server = create_agent_server(rt, workspace)
+    try:
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
+            report = _text(await client.call_tool("delegate", {"task": "edit"}))
+            assert report.split("files written/edited: ")[1] == "saved.txt"
+            log = _text(await client.call_tool("transcript", {"session_id": _sid(report)}))
+            assert "Created saved.txt" in log and "missing.txt does not exist" in log
+    finally:
+        await rt.aclose()
+
+
 async def test_toolloom_delegates_to_itself_through_code_mode(make_runtime, workspace):
     sub = make_runtime(["sub-agent finished: 42"])
     parent = make_runtime(
@@ -94,13 +112,48 @@ async def test_delegate_parallel(make_runtime, workspace):
         result = await client.call_tool(
             "delegate_parallel", {"tasks": ["first", "second"], "workspace_dirs": ["a", "."]}
         )
-        out = _text(result)
         assert not result.isError
-        one, two = out.split("## task 2")
-        assert "echo: first" in one and "echo: second" in two
-        sids = [line.split()[1] for line in out.splitlines() if line.startswith("session_id:")]
+        reports = result.structuredContent["result"]  # a list, one report per task
+        assert [c.text for c in result.content] == reports  # one text block each
+        assert "echo: first" in reports[0] and "echo: second" in reports[1]
+        sids = [_sid(r) for r in reports]
         assert len(set(sids)) == 2
         assert rt.store.load(sids[0]).workspace == (workspace / "a").resolve()
 
         bad = await client.call_tool("delegate_parallel", {"tasks": ["x"], "workspace_dirs": []})
         assert bad.isError and "one entry per task" in _text(bad)
+
+
+async def test_delegate_defaults_to_the_callers_workspace(make_runtime, workspace, tmp_path):
+    """A shared agent server works in the calling session's folder, not its own."""
+    server_dir = tmp_path / "server"
+    server_dir.mkdir()
+    sub = make_runtime([call("write", "w1", path="out.txt", content="hi\n"), "wrote it"])
+    parent = make_runtime(
+        [
+            call("python", "p1", code=(
+                "r = mcp.toolloom.delegate(task='write out.txt')\n"
+                "print(r)\n"
+                "print(mcp.toolloom.delegate_parallel(tasks=['a', 'b'], "
+                "workspace_dirs=['sub', 'sub']))"
+            )),
+            "done",
+        ],
+        servers=[ServerSpec(name="toolloom", instance=create_agent_server(sub, server_dir))],
+    )
+    (workspace / "sub").mkdir()
+    live = await parent.open(workspace=workspace)
+    events = await collect(live.run("delegate"))
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert not result["is_error"], result["content"]
+    assert (workspace / "out.txt").read_text() == "hi\n"
+    assert not (server_dir / "out.txt").exists()
+    # Code Mode gets a list from delegate_parallel, and relative workspace_dirs resolve
+    # against the caller's folder
+    last = result["content"].strip().splitlines()[-1]
+    assert last.startswith("[") and last.endswith("]")
+    sids = re.findall(r"session_id: (\S+?)(?:\\n|\s)", result["content"])
+    assert len(sids) == 3
+    assert {sub.store.load(s).workspace for s in sids[1:]} == {(workspace / "sub").resolve()}
+    await parent.aclose()
+    await sub.aclose()

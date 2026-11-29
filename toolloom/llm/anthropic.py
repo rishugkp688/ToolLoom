@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
 from .base import HttpProvider, parse_json_args
 from .types import (
+    EFFORTS,
     Completion,
     Image,
     Message,
+    ModelCaps,
     ModelInfo,
     ProviderError,
     ReasoningDelta,
@@ -24,10 +27,54 @@ from .types import (
 
 API_VERSION = "2023-06-01"
 _STOP = {"model_context_window_exceeded": "context_overflow"}
+_FAMILY = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)")
+
+
+def claude_generation(model: str) -> tuple[int, int]:
+    """(major, minor) of a Claude model id. Unknown future Claude ids count as newest;
+    models that aren't Claude (other models on a Messages-compatible API) as (0, 0),
+    so they get no Claude-only settings."""
+    name = model.lower().rsplit("/", 1)[-1]
+    if "claude" not in name:
+        return (0, 0)
+    match = _FAMILY.search(name)
+    if match is None:
+        return (3, 0) if re.search(r"claude-\d", name) else (99, 0)  # claude-3-5-sonnet...
+    if match.group(1) in ("fable", "mythos"):
+        return (99, 0)
+    return int(match.group(2)), int(match.group(3) or 0)
+
+
+def claude_caps(model: str) -> ModelCaps:
+    """Effort levels per Claude generation: none before Opus 4.5; low-high on Opus 4.5;
+    adds max on 4.6; xhigh arrived with Opus 4.7."""
+    gen = claude_generation(model)
+    if gen >= (4, 7):
+        return ModelCaps(efforts=EFFORTS)
+    if gen >= (4, 6):
+        return ModelCaps(efforts=("low", "medium", "high", "max"))
+    if gen == (4, 5) and "opus" in model.lower():
+        return ModelCaps(efforts=("low", "medium", "high"))
+    return ModelCaps(efforts=())
+
+
+def thinking_config(model: str) -> dict[str, Any] | None:
+    """Adaptive thinking with readable summaries on Claude 4.6 and later (4.6 summarizes
+    by default; 4.7+ default to empty thinking text). Older models need a fixed budget,
+    so they get none."""
+    gen = claude_generation(model)
+    if gen >= (4, 7):
+        return {"type": "adaptive", "display": "summarized"}
+    if gen >= (4, 6):
+        return {"type": "adaptive"}
+    return None
 
 
 class AnthropicProvider(HttpProvider):
     default_max_tokens = 32000
+
+    def default_caps(self, model: str) -> ModelCaps:
+        return claude_caps(model)
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -55,6 +102,7 @@ class AnthropicProvider(HttpProvider):
         messages: list[Message],
         tools: list[ToolSpec],
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         payload: dict[str, Any] = {
             "model": model,
@@ -62,6 +110,11 @@ class AnthropicProvider(HttpProvider):
             "messages": to_anthropic_messages(messages),
             "stream": True,
         }
+        if effort:
+            payload["output_config"] = {"effort": effort}
+        thinking_setting = thinking_config(model)
+        if thinking_setting:
+            payload["thinking"] = thinking_setting
         if system:
             payload["system"] = [
                 {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
@@ -74,7 +127,8 @@ class AnthropicProvider(HttpProvider):
 
         blocks: dict[int, dict[str, Any]] = {}
         usage = Usage()
-        stop = "end_turn"
+        stop = None
+        done = False
 
         async for event, data in self._sse("/messages", payload, self._headers()):
             try:
@@ -84,6 +138,9 @@ class AnthropicProvider(HttpProvider):
             kind = frame.get("type", event)
             if kind == "error":
                 raise ProviderError(f"{self.name}: {self._redact(json.dumps(frame.get('error')))}")
+            if kind == "message_stop":
+                done = True
+                break
             if kind == "message_start":
                 u = (frame.get("message") or {}).get("usage") or {}
                 usage = Usage(
@@ -126,23 +183,37 @@ class AnthropicProvider(HttpProvider):
                 if u.get("input_tokens"):
                     usage.input_tokens = int(u["input_tokens"])
 
-        text, thinking, signature, calls = [], [], None, []
+        if stop is None and not done:
+            raise ProviderError(f"{self.name}: stream ended before the message finished")
+        stop = stop or "end_turn"
+        text, thinking, calls, raw = [], [], [], []
         for _, block in sorted(blocks.items()):
             btype = block.get("type")
             if btype == "text":
                 text.append(block["text"])
+                raw.append({"type": "text", "text": block["text"]})
             elif btype == "thinking":
                 thinking.append(block.get("thinking", ""))
-                signature = block.get("signature") or signature
+                item = {"type": "thinking", "thinking": block.get("thinking", "")}
+                if block.get("signature"):  # Claude signs its thinking; others may not
+                    item["signature"] = block["signature"]
+                raw.append(item)
             elif btype == "tool_use":
                 args = parse_json_args(block["_json"]) if block["_json"] else block.get("input", {})
                 calls.append(ToolCall(id=block["id"], name=block["name"], arguments=args))
+                raw.append({"type": "tool_use", "id": block["id"], "name": block["name"],
+                            "input": args})
+            elif btype:  # redacted_thinking and anything newer: keep it to send back as is
+                raw.append({k: v for k, v in block.items()
+                            if not k.startswith("_") and not (k == "text" and not v)})
+        signature = next((b["signature"] for b in reversed(raw) if b.get("signature")), None)
         message = Message(
             role="assistant",
             content="".join(text),
             tool_calls=calls,
             reasoning="".join(thinking) or None,
             reasoning_signature=signature,
+            raw={"anthropic": raw} if raw else None,
             usage=usage,
             stop_reason=stop,
             model=model,
@@ -186,6 +257,12 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
                     }
                 ],
             )
+        elif m.role == "assistant" and m.raw and m.raw.get("anthropic"):
+            # Replay the response block for block: thinking blocks must come back unchanged.
+            push("assistant", [
+                dict(b) for b in m.raw["anthropic"]
+                if not (b.get("type") == "text" and not b.get("text", "").strip())
+            ] or [{"type": "text", "text": "(empty)"}])
         elif m.role == "assistant":
             blocks: list[dict[str, Any]] = []
             if m.reasoning and m.reasoning_signature:
@@ -196,7 +273,7 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
                         "signature": m.reasoning_signature,
                     }
                 )
-            if m.content:
+            if m.content.strip():  # the API rejects whitespace-only text blocks
                 blocks.append({"type": "text", "text": m.content})
             for c in m.tool_calls:
                 blocks.append(

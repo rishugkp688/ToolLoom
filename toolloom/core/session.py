@@ -98,18 +98,22 @@ class SessionStore:
         return session
 
     def load(self, sid: str) -> Session:
-        path = self.root / f"{Path(sid).name}.jsonl"
+        if Path(sid).name != sid:
+            raise KeyError(sid)
+        path = self.root / f"{sid}.jsonl"
         if not path.exists():
             raise KeyError(sid)
         meta = json.loads(path.with_suffix(".meta.json").read_text())
         session = Session(id=sid, path=path, meta=meta)
-        with open(path, encoding="utf-8") as fh:
+        last_line = b""
+        with path.open("rb") as fh:
             for line in fh:
+                last_line = line
                 if not line.strip():
                     continue
                 try:
                     entry = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue  # tolerate a torn final line
                 kind = entry.get("type")
                 if kind == "message":
@@ -118,6 +122,11 @@ class SessionStore:
                     session.compaction = Compaction(entry["summary"], entry["first_kept"])
                 elif kind == "prune":
                     session.pruned |= set(entry["indices"])
+        # A crash may omit the last newline, even after a complete JSON object.
+        # Keep the original bytes and give the next record its own line.
+        if last_line and not last_line.endswith(b"\n"):
+            with path.open("ab") as fh:
+                fh.write(b"\n")
         _repair(session)
         return session
 
@@ -131,17 +140,19 @@ class SessionStore:
         return sorted(metas, key=lambda m: m.get("updated", 0), reverse=True)
 
     def delete(self, sid: str) -> None:
-        base = self.root / Path(sid).name
-        base.with_suffix(".jsonl").unlink(missing_ok=True)
-        base.with_suffix(".meta.json").unlink(missing_ok=True)
+        if Path(sid).name == sid:
+            (self.root / f"{sid}.jsonl").unlink(missing_ok=True)
+            (self.root / f"{sid}.meta.json").unlink(missing_ok=True)
 
 
 def _repair(session: Session) -> None:
     """A crash can leave tool calls without results; close them so the transcript is valid."""
-    answered = {m.tool_call_id for m in session.messages if m.role == "tool"}
-    for i in range(len(session.messages) - 1, -1, -1):
-        m = session.messages[i]
-        if m.role == "assistant" and m.tool_calls:
+    answered = set()
+    for m in reversed(session.messages):
+        if m.role == "tool":
+            answered.add(m.tool_call_id)
+            continue
+        if m.role == "assistant":
             missing = [c for c in m.tool_calls if c.id not in answered]
             for c in missing:
                 session.append(
@@ -153,4 +164,4 @@ def _repair(session: Session) -> None:
                         is_error=True,
                     )
                 )
-            break
+        break

@@ -119,7 +119,7 @@ class ContextManager:
             return text
         folder = self.session.workspace / ".toolloom" / "outputs"
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{self.session.id}-{_safe(call_id)}.txt"
+        path = folder / f"{self.session.id}-{len(self.session.messages)}-{_safe(call_id)}.txt"
         path.write_text(text, encoding="utf-8")
         head, tail = text[: int(limit * 0.6)], text[-int(limit * 0.3) :]
         lines = text.count("\n") + 1
@@ -161,7 +161,7 @@ class ContextManager:
         budget = max(window - self.config.reserve_output_tokens, window // 2)
         return self.tokens(system, self.view()) >= budget * self.config.compact_at
 
-    def _cut_point(self, window: int, force: bool) -> int | None:
+    def _cut_point(self, window: int) -> int | None:
         s = self.session
         start = s.compaction.first_kept if s.compaction else 0
         keep = int(window * self.config.keep_recent_fraction)
@@ -176,17 +176,18 @@ class ContextManager:
             for j in range(max(i, start + 1), len(s.messages)):
                 if s.messages[j].role in kinds:
                     return j
-        if force:
-            for j in range(len(s.messages) - 1, start, -1):
-                if s.messages[j].role in ("user", "assistant"):
-                    return j
+        # The newest messages alone are over the keep budget (a big paste or tool
+        # result): keep from the latest user/assistant message and summarise the rest.
+        for j in range(len(s.messages) - 1, start, -1):
+            if s.messages[j].role in ("user", "assistant"):
+                return j
         return None
 
     async def compact(
-        self, model: str | None, window: int, *, force: bool = False, focus: str | None = None
+        self, model: str | None, window: int, *, focus: str | None = None
     ) -> str | None:
         """Summarise old history. Returns the summary, or None if there was nothing to do."""
-        cut = self._cut_point(window, force)
+        cut = self._cut_point(window)
         s = self.session
         start = s.compaction.first_kept if s.compaction else 0
         if cut is None or cut <= start:

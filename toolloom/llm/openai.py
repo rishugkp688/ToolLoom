@@ -15,6 +15,7 @@ from .types import (
     Completion,
     Image,
     Message,
+    ModelCaps,
     ModelInfo,
     ProviderError,
     ReasoningDelta,
@@ -26,6 +27,10 @@ from .types import (
     Usage,
 )
 
+# Chat Completions' reasoning_effort levels. Servers that take more (some accept
+# "xhigh") can say so with "efforts" in the provider's config.
+OPENAI_EFFORTS = ("low", "medium", "high")
+
 _FINISH = {
     "stop": "end_turn",
     "tool_calls": "tool_use",
@@ -36,6 +41,9 @@ _FINISH = {
 
 
 class OpenAIProvider(HttpProvider):
+    def default_caps(self, model: str) -> ModelCaps:
+        return ModelCaps(efforts=OPENAI_EFFORTS)
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
@@ -43,7 +51,9 @@ class OpenAIProvider(HttpProvider):
         return headers
 
     async def list_models(self) -> list[ModelInfo]:
-        data = await self._get_json("/models", self._headers())
+        return self.parse_models(await self._get_json("/models", self._headers()))
+
+    def parse_models(self, data: Any) -> list[ModelInfo]:
         entries = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
         models = []
         for entry in entries or []:
@@ -69,6 +79,7 @@ class OpenAIProvider(HttpProvider):
         messages: list[Message],
         tools: list[ToolSpec],
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         payload: dict[str, Any] = {
             "model": model,
@@ -90,6 +101,8 @@ class OpenAIProvider(HttpProvider):
             ]
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        if effort:
+            payload["reasoning_effort"] = effort
 
         text: list[str] = []
         reasoning: list[str] = []
@@ -97,9 +110,11 @@ class OpenAIProvider(HttpProvider):
         announced: set[int] = set()
         usage = Usage()
         finish: str | None = None
+        done = False
 
         async for _event, data in self._sse("/chat/completions", payload, self._headers()):
             if data.strip() == "[DONE]":
+                done = True
                 break
             try:
                 chunk = json.loads(data)
@@ -130,6 +145,9 @@ class OpenAIProvider(HttpProvider):
                         yield ToolCallDelta(index=idx, id=acc["id"], name=acc["name"])
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
+
+        if finish is None and not done:
+            raise ProviderError(f"{self.name}: stream ended before the completion finished")
 
         tool_calls = [
             ToolCall(

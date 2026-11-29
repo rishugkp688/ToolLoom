@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,9 @@ Workspace tools. Paths are relative to the workspace root unless absolute.
 - write: create or overwrite a whole file. edit: exact string replacement in a file.
 - python: a persistent Python kernel (state survives between calls, like a notebook
   cell; the last expression is echoed). It is your shell and your tool factory:
-  * sh("cmd") runs a shell command, prints its output and returns a result (.code, .out).
+  * sh("cmd", timeout=60) runs a shell command, prints its output and returns a result
+    (.code, .out, .ok). On timeout it kills the command and everything it started, and
+    returns a failed result with the output so far.
   * bg("npm run dev", name="web") starts a long-running process; .tail(), .wait_for("ready"),
     .stop(); jobs() lists them. Use it for servers/watchers instead of blocking sh().
   * mcp.<server>.<tool>(**kwargs) calls any MCP tool listed under "Code Mode APIs";
@@ -43,7 +47,8 @@ Workspace tools. Paths are relative to the workspace root unless absolute.
     docstring; that folder is importable.
   * save_skill(name, description, instructions, files={...}, scope="global"|"project")
     creates a reusable skill (SKILL.md + scripts) available to every future session.
-  * subprocesses, pip installs, network and file access all work.\
+  * subprocesses, network and file access all work. Install packages with the command
+    in the Environment section (it names the kernel's interpreter).\
 """
 
 
@@ -55,10 +60,16 @@ def resolve(root: Path, path: str) -> Path:
 def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
     root = Path(root).resolve()
     owns_kernel = kernel is None  # standalone: the server manages the kernel's lifetime
-    if kernel is None:  # standalone server: discover skills the way the runtime does
+    if kernel is None:  # standalone server: find skills and the toolbox like the runtime
+        home = Path(os.environ.get("TOOLLOOM_HOME") or Path.home() / ".toolloom").expanduser()
         dirs = [root / ".toolloom" / "skills", root / ".claude" / "skills",
-                Path.home() / ".toolloom" / "skills", Path.home() / ".claude" / "skills"]
-        kernel = Kernel(root, env={"TOOLLOOM_SKILL_DIRS": json.dumps([str(d) for d in dirs])})
+                home / "skills", Path.home() / ".claude" / "skills"]
+        kernel = Kernel(
+            root,
+            extra_paths=[root / ".toolloom" / "tools", home / "tools"],
+            env={"TOOLLOOM_HOME": str(home),
+                 "TOOLLOOM_SKILL_DIRS": json.dumps([str(d) for d in dirs])},
+        )
 
     @asynccontextmanager
     async def lifespan(_server):
@@ -95,7 +106,11 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
         if b"\x00" in data[:8192]:
             return f"{path} is a binary file ({len(data)} bytes). Use python to inspect it."
         all_lines = data.decode("utf-8", "replace").splitlines()
+        if not all_lines:
+            return "(empty file)"
         start = max(offset, 1)
+        if start > len(all_lines):
+            return f"{path} has only {len(all_lines)} lines; offset {start} is past the end."
         chunk = all_lines[start - 1 : start - 1 + max(limit, 1)]
         out = []
         for n, line in enumerate(chunk, start):
@@ -103,8 +118,6 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
                 line = line[:MAX_LINE] + f"... [{len(line) - MAX_LINE} more chars]"
             out.append(f"{n}\t{line}")
         end = start + len(chunk) - 1
-        if not all_lines:
-            return "(empty file)"
         if end < len(all_lines) or start > 1:
             out.append(f"[lines {start}-{end} of {len(all_lines)}]")
         return "\n".join(out)
@@ -129,25 +142,36 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
         target = resolve(root, path)
         if not target.is_file():
             raise FileNotFoundError(f"{path} does not exist")
+        if not old_string:
+            raise ValueError("old_string is empty; use write to create or replace a whole file")
         if old_string == new_string:
             raise ValueError("old_string and new_string are identical")
-        text = target.read_text(encoding="utf-8")
-        count = text.count(old_string)
-        if count == 0:
+        with target.open(encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        # read() shows logical lines. Match those across platforms and preserve
+        # every byte outside the edit, including mixed line endings.
+        newline = re.compile(r"\r\n|\r|\n")
+        parts = (re.escape(part) for part in newline.split(old_string))
+        pattern = re.compile(r"(?:\r\n|\r|\n)".join(parts))
+        first = pattern.search(text)
+        if first is None:
             hint = _closest_hint(text, old_string)
             raise ValueError(f"old_string not found in {path}.{hint}")
-        if count > 1 and not replace_all:
+        if not replace_all and pattern.search(text, first.end()):
             raise ValueError(
-                f"old_string occurs {count} times in {path}; add context or set replace_all"
+                f"old_string occurs {len(pattern.findall(text))} times in {path}; "
+                "add context or set replace_all"
             )
-        updated = (
-            text.replace(old_string, new_string)
-            if replace_all
-            else text.replace(old_string, new_string, 1)
-        )
+        first_newline = newline.search(text)
+
+        def replacement(match: re.Match) -> str:
+            ending = newline.search(match[0]) or first_newline
+            return re.sub(r"(?<!\r)\n", lambda _: ending[0], new_string) if ending else new_string
+
+        updated, count = pattern.subn(replacement, text, count=0 if replace_all else 1)
         target.write_text(updated, encoding="utf-8", newline="")
-        line = text[: text.index(old_string)].count("\n") + 1
-        return f"Edited {path}: {count if replace_all else 1} replacement(s) at line {line}"
+        line = len(newline.findall(text, 0, first.start())) + 1
+        return f"Edited {path}: {count} replacement(s) at line {line}"
 
     @server.tool(structured_output=False)
     async def python(code: str, timeout: float = 120) -> Any:

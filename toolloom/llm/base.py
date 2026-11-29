@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
 import httpx
 
-from .types import Message, ModelInfo, ProviderError, StreamEvent, ToolSpec
+from .types import EFFORTS, Message, ModelCaps, ModelInfo, ProviderError, StreamEvent, ToolSpec
 
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504, 529}
 
 
 class Provider(Protocol):
-    """An LLM backend. Implementations translate to/from one wire format."""
+    """An LLM backend. Implementations translate to/from one wire format.
+
+    To add one (Bedrock, Vertex, a new API...): implement ``stream`` (translating
+    the neutral types, ``max_tokens`` and ``effort`` to the wire), ``list_models`` and
+    ``capabilities``, then register the class in ``gateway.PROVIDER_TYPES``.
+    Subclassing ``HttpProvider`` gives retries, redaction and the ``efforts`` config
+    override for free; then only ``default_caps`` needs writing.
+    """
 
     name: str
 
@@ -27,9 +35,12 @@ class Provider(Protocol):
         messages: list[Message],
         tools: list[ToolSpec],
         max_tokens: int | None = None,
+        effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
 
     async def list_models(self) -> list[ModelInfo]: ...
+
+    def capabilities(self, model: str) -> ModelCaps: ...
 
 
 class HttpProvider:
@@ -46,13 +57,29 @@ class HttpProvider:
         headers: dict[str, str] | None = None,
         client: httpx.AsyncClient | None = None,
         max_retries: int = 3,
+        efforts: list[str] | None = None,
     ) -> None:
         self.name = name
+        # "efforts" in the provider's config overrides what the adapter assumes.
+        self.effort_override = (
+            tuple(e for e in EFFORTS if e in {str(x).strip().lower() for x in efforts})
+            if efforts is not None
+            else None
+        )
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.extra_headers = headers or {}
         self._client = client
         self.max_retries = max_retries
+
+    def capabilities(self, model: str) -> ModelCaps:
+        if self.effort_override is not None:
+            return dataclasses.replace(self.default_caps(model), efforts=self.effort_override)
+        return self.default_caps(model)
+
+    def default_caps(self, model: str) -> ModelCaps:
+        """What this API accepts for `model`. Adapters override this."""
+        return ModelCaps()
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:

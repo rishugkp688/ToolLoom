@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import io
+import json
+import stat
+import sys
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -40,6 +43,34 @@ async def test_ai_title_generated_on_first_turn(make_runtime, workspace):
     events = await collect(live.run("again"))  # no second title call
     assert "title" not in [e["type"] for e in events]
     await rt.aclose()
+
+
+async def test_generated_title_respects_rename_during_first_turn(make_runtime, workspace):
+    rt = make_runtime(["answer", "Generated Title"], titles=True)
+    live = await rt.open(workspace=workspace)
+    try:
+        async for event in live.run("hello"):
+            if event["type"] == "user":
+                live.session.update_meta(title="My title", title_source="user")
+        assert live.session.meta["title"] == "My title"
+    finally:
+        await rt.aclose()
+
+
+def test_dotenv_home_and_context_window_precedence(workspace, tmp_path, monkeypatch):
+    from toolloom.config import load_config
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv("TOOLLOOM_HOME", raising=False)
+    monkeypatch.delenv("MODEL_CONTEXT_WINDOW", raising=False)
+    monkeypatch.setenv("TOOLLOOM_MODEL", "example")
+    home = tmp_path / "data"
+    home.mkdir()
+    (workspace / ".env").write_text(f"TOOLLOOM_HOME={home}\n")
+    (home / ".env").write_text("MODEL_CONTEXT_WINDOW=16000\n")
+    (home / "config.json").write_text(json.dumps({"context_windows": {"example": 8000}}))
+    config = load_config(workspace)
+    assert config.home == home and config.context_windows["example"] == 16000
 
 
 async def test_agent_creates_skill_then_runs_its_script(make_runtime, workspace):
@@ -150,6 +181,18 @@ def test_prompt_lists_installed_programs(monkeypatch, tmp_path):
     )
     assert "- Installed: git · not installed: bash, uv, node" in text
     assert "playwright browsers" in text.split("not installed:")[1]
+    # no uv: the kernel's interpreter installs with its own pip
+    assert f"interpreter: {sys.executable} (Python" in text
+    assert f"`{sys.executable} -m pip install <package>`" in text
+
+    monkeypatch.setattr(prompt.shutil, "which", lambda exe: f"/usr/bin/{exe}")
+    other = prompt.build_system_prompt(
+        workspace=tmp_path, home=tmp_path, tool_guidance=[], code_api="", skills=[],
+        toolbox=[], python="/opt/py/bin/python3",
+    )
+    # with uv, name the interpreter explicitly (a bare `uv pip install` picks another)
+    assert "interpreter: /opt/py/bin/python3 ·" in other
+    assert "`uv pip install --python /opt/py/bin/python3 <package>`" in other
 
     # probed live: a program installed later appears on the next build
     monkeypatch.setattr(prompt.shutil, "which", lambda exe: f"/usr/bin/{exe}")
@@ -168,6 +211,11 @@ async def test_cli_one_shot_reports_failure(make_runtime, workspace, capsys):
     assert "401" in capsys.readouterr().out
     await cli.turn("again")
     assert not cli.failed
+    rt.config.agent.max_steps = 1
+    rt.fake.queue(call("read", "r1", path="."))
+    await cli.turn("needs another step")
+    assert cli.failed and "[stopped: max_steps]" in capsys.readouterr().out
+    await rt.aclose()
 
 
 def test_git_branch_keeps_slashes(tmp_path):
@@ -193,6 +241,40 @@ def test_skill_install_rejects_option_urls_and_drops_symlinks(tmp_path):
     src.mkdir(parents=True)
     (src / "SKILL.md").write_text("---\nname: evil\ndescription: x\n---\nhi\n")
     (src / "key.txt").symlink_to(secret)
+    alias = src.parent / "alias"
+    alias.mkdir()
+    (alias / "SKILL.md").symlink_to(src / "SKILL.md")
     assert _copy_skill_dirs(tmp_path / "src", tmp_path / "skills", False) == ["evil"]
     assert (tmp_path / "skills" / "evil" / "SKILL.md").exists()
     assert not (tmp_path / "skills" / "evil" / "key.txt").exists()
+
+
+def test_zip_install_omits_link_entries(tmp_path):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("notes/SKILL.md", "---\nname: notes\ndescription: Notes\n---\n")
+        link = zipfile.ZipInfo("notes/alias")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(link, "SKILL.md")
+    assert install_archive(tmp_path, "notes.zip", data.getvalue()) == ["notes"]
+    assert [p.name for p in (tmp_path / "notes").iterdir()] == ["SKILL.md"]
+
+
+def test_git_skill_selection_stays_within_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    import pytest
+
+    from toolloom.core.skills import install_url
+
+    def clone(args, **kwargs):
+        from pathlib import Path
+
+        repo = Path(args[-1])
+        repo.mkdir()
+        (repo / "skills").symlink_to(tmp_path, target_is_directory=True)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", clone)
+    with pytest.raises(ValueError, match="inside the cloned repository"):
+        install_url(tmp_path / "installed", "https://github.com/example/notes/tree/main/skills")

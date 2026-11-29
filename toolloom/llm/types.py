@@ -14,6 +14,41 @@ from typing import Any, Literal
 
 Role = Literal["user", "assistant", "tool"]
 
+# Reasoning effort levels, lowest first. None means "the provider's default".
+# Anthropic sends them as output_config.effort; OpenAI-compatible servers as
+# reasoning_effort. Not every model accepts every level (or effort at all).
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def check_effort(effort: str | None) -> str | None:
+    """Normalise an effort setting: a level from EFFORTS, or None for the default."""
+    if effort is None or not str(effort).strip() or str(effort).strip().lower() == "default":
+        return None
+    value = str(effort).strip().lower()
+    if value not in EFFORTS:
+        raise ValueError(f"effort must be one of {', '.join(EFFORTS)} (or default)")
+    return value
+
+
+@dataclass(frozen=True)
+class ModelCaps:
+    """What a model accepts, as its provider adapter knows it. Add fields here (with a
+    permissive default) when interfaces need to know more about a model."""
+
+    efforts: tuple[str, ...] = EFFORTS  # supported effort levels, lowest first; () = none
+
+    def clamp(self, effort: str | None) -> str | None:
+        """The level actually sent for a requested one: itself when supported, else the
+        nearest supported level below it (or the lowest), and None when the model
+        takes no effort setting."""
+        if effort is None or not self.efforts:
+            return None
+        if effort in self.efforts:
+            return effort
+        rank = EFFORTS.index(effort)
+        below = [e for e in self.efforts if EFFORTS.index(e) <= rank]
+        return below[-1] if below else self.efforts[0]
+
 
 @dataclass
 class ToolCall:
@@ -102,7 +137,10 @@ class Message:
     # assistant only
     tool_calls: list[ToolCall] = field(default_factory=list)
     reasoning: str | None = None
-    reasoning_signature: str | None = None  # Anthropic thinking signature
+    reasoning_signature: str | None = None  # Anthropic thinking signature (legacy)
+    # Opaque provider data an adapter replays verbatim, keyed by wire format
+    # (e.g. {"anthropic": [content blocks]}: thinking blocks must go back unchanged).
+    raw: dict[str, Any] | None = None
     # tool only
     tool_call_id: str | None = None
     name: str | None = None
@@ -143,6 +181,7 @@ class ModelInfo:
     provider: str
     context_window: int | None = None
     label: str | None = None
+    efforts: tuple[str, ...] | None = None  # filled in by the gateway from ModelCaps
 
 
 # --- stream events -------------------------------------------------------------

@@ -10,8 +10,10 @@ Settings are layered, and each layer overrides the one before it:
 3. `<workspace>/.toolloom/config.json`,
 4. environment variables, including those loaded from `.env`.
 
-`.env` files are read from the workspace, the current folder and `~/.toolloom/`, in
-that order. A variable that is already set is never overwritten.
+`.env` files are read from the workspace, the current folder and the ToolLoom data
+folder, in that order. Set `TOOLLOOM_HOME` in the shell, workspace or current
+folder to select the data folder before its `.env` and `config.json` are read.
+A variable that is already set keeps its value.
 
 ## config.json
 
@@ -33,7 +35,8 @@ that order. A variable that is already set is never overwritten.
   "context": {"compact_at": 0.8, "max_tool_output_chars": 30000},
   "context_windows": {"ollama:qwen3:8b": 32768},
   "max_steps": 200,
-  "max_output_tokens": 16000
+  "max_output_tokens": 16000,
+  "effort": "high"
 }
 ```
 
@@ -41,12 +44,13 @@ that order. A variable that is already set is never overwritten.
 | --- | --- | --- |
 | `model` | `deepseek/deepseek-v4-flash` | Model used for new sessions |
 | `default_provider` | `commandcode` | Provider for model ids without a `provider:` prefix |
-| `providers` | `commandcode`, `ollama` | Named providers, merged with the defaults |
+| `providers` | `commandcode`, `ollama` | Named providers. An entry with a built-in name extends it, so `{"commandcode": {"efforts": ["low"]}}` keeps its type and URL; a project entry extends the global one the same way |
 | `mcpServers` | none | External MCP servers (see below) |
 | `context` | see below | Context management thresholds |
-| `context_windows` | none | Window sizes for models whose provider doesn't report one |
+| `context_windows` | none | Window sizes per model reference; they override what the provider reports. `model` and `<default provider>:model` name the same model |
 | `max_steps` | `200` | Model calls allowed per turn |
 | `max_output_tokens` | provider default | Output token limit per model call |
+| `effort` | provider default | Reasoning effort for new sessions: `low`, `medium`, `high`, `xhigh` or `max` (see below) |
 | `python` | this interpreter | Python executable for the kernel, e.g. a project's `.venv/bin/python` (any Python 3.11+; it needs no packages) |
 | `system_prompt_extra` | none | Text appended to the system prompt |
 | `host`, `port` | `127.0.0.1`, `8000` | Where `toolloom web` listens |
@@ -54,13 +58,15 @@ that order. A variable that is already set is never overwritten.
 ## Providers and models
 
 A provider entry has a `type`, a `base_url`, and optionally `api_key` (literal),
-`api_key_env` (the name of an environment variable holding the key) and `headers`.
+`api_key_env` (the name of an environment variable holding the key), `headers`, and
+`efforts`: the reasoning-effort levels its models accept, when they differ from what
+the adapter assumes (see [reasoning effort](#reasoning-effort)).
 
 | `type` | Speaks | Use for |
 | --- | --- | --- |
 | `openai` | `/chat/completions` | Ollama, LM Studio, vLLM, OpenRouter, OpenAI and any compatible server |
-| `anthropic` | `/messages` | Anthropic's API, with extended thinking and prompt caching |
-| `commandcode` | both | Command Code: Claude models go to `/messages`, everything else to `/chat/completions` |
+| `anthropic` | `/messages` | Anthropic's API, with prompt caching and readable thinking summaries |
+| `commandcode` | both | Command Code: each model goes to the endpoint its model list names (`supported_endpoints`); Claude models use `/messages` |
 
 Models are referenced as `model` (uses the default provider) or `provider:model`:
 
@@ -70,13 +76,52 @@ toolloom -m ollama:qwen3:8b                 # the "ollama" provider, model "qwen
 toolloom -m anthropic:claude-sonnet-5-5
 ```
 
+### Reasoning effort
+
+Effort trades thoroughness for speed and cost: higher levels let the model think
+longer before answering. Set a default with `effort` in `config.json` or
+`TOOLLOOM_EFFORT`, per run with `toolloom -e high`, in the REPL with `/effort high`,
+or with the effort picker next to the model in the web UI. Each session remembers
+its own level, and a change applies from the next model call, even mid-turn.
+`default` sends nothing, so the provider decides.
+
+Each adapter declares effort levels for the interface. The session keeps the level
+you chose when you switch models. ToolLoom sends the nearest supported level at or
+below your choice, or the lowest available level if your choice is below them all.
+For models with an empty list of levels, ToolLoom omits the field.
+
+| Provider | Sent as | Levels |
+| --- | --- | --- |
+| `anthropic` | `output_config.effort` | All five on Claude 4.7 and later (Opus 5.5, Sonnet 5.5, Fable…); `low`–`high` and `max` on 4.6; `low`–`high` on Opus 4.5; none on older Claude models or on other models served over `/messages` |
+| `openai` | `reasoning_effort` | `low`, `medium`, `high` |
+| `commandcode` | as `anthropic` for models on `/messages`, as `openai` for the rest | the same |
+
+The table describes ToolLoom's adapter defaults. To configure the levels your
+endpoint accepts, declare them on the provider.
+
+```json
+"providers": {"vllm": {"type": "openai", "base_url": "http://localhost:8001/v1",
+                       "efforts": ["low", "medium", "high", "xhigh"]}}
+```
+
+`"efforts"` applies to every model of that provider, replacing the built-in table;
+`"efforts": []` turns the setting off for them.
+
+On Claude 4.6 and later, ToolLoom asks for adaptive thinking with readable
+summaries (`display: "summarized"` on 4.7 and later, where thinking text is
+otherwise empty), which the web UI shows as collapsible reasoning and the terminal
+shows dimmed. Older Claude models and other models on `/messages` get no thinking
+setting. Thinking blocks are stored exactly as returned and sent back unchanged, as
+the API requires.
+
 To use images, pick a model that accepts them. ToolLoom sends images in each
 provider's own format, and a model that can't take them returns an error.
 
-The context window is taken from the provider's model list when it reports one.
-Otherwise it comes from `context_windows`, then `MODEL_CONTEXT_WINDOW`, then a
-default of 128,000 tokens. Requests that fail with 408, 429 or 5xx are retried with
-backoff, honouring `Retry-After`.
+The context window is taken from `context_windows` (or `MODEL_CONTEXT_WINDOW` for
+the default model) when set, otherwise from the provider's model list when it
+reports one, otherwise it defaults to 128,000 tokens. Streaming requests retry
+HTTP 408, 429, 500, 502, 503, 504 and 529 up to three times. A numeric
+`Retry-After` sets the delay in seconds, capped at 30 seconds.
 
 ## MCP servers
 
@@ -89,17 +134,18 @@ an existing block (the web UI's Settings can import one).
 | `url`, `headers` | Connect to a remote server over Streamable HTTP |
 | `transport` (or `type`) | `"sse"` for legacy SSE servers; inferred when the URL ends in `/sse` |
 | `mode` | `"code"` (default): Python functions in the kernel. `"direct"`: model tools named `server__tool` |
-| `timeout` | Seconds per call (default 300) |
+| `timeout` | Seconds per call (default 300; `0` for no limit) |
 | `disabled` | `true` skips the server |
 
 Use `code` mode unless a server's tools need to be called one at a time by the model.
 In code mode the agent can loop, filter and combine results in one Python cell, and
 the tool descriptions cost far fewer tokens.
 
-Servers added or edited from the web UI are saved to `~/.toolloom/config.json` and
-attached to running sessions immediately. Servers in a project's
-`.toolloom/config.json` start whenever a session opens in that project; see the
-[safety model](safety.md).
+The web UI's MCP settings edit the global server list in `~/.toolloom/config.json`.
+A project can override or disable a global server by name in its own
+`.toolloom/config.json`. Global edits reach open sessions that inherit that server.
+Project-only servers start when a session opens in that project. The name
+`workspace` is reserved for the four built-in tools. [Safety model](safety.md)
 
 ## Context management
 
@@ -122,9 +168,12 @@ The `context` object tunes [context management](architecture.md#context-manageme
 | `COMMANDCODE_BASE_URL` | Override the Command Code endpoint |
 | `COMMANDCODE_MODEL`, `TOOLLOOM_MODEL` | Default model (`TOOLLOOM_MODEL` wins) |
 | `TOOLLOOM_PROVIDER` | Default provider for bare model ids |
+| `TOOLLOOM_EFFORT` | Default reasoning effort (overrides `effort` in `config.json`) |
 | `TOOLLOOM_HOME` | Data folder (default `~/.toolloom`) |
 | `TOOLLOOM_HOST`, `TOOLLOOM_PORT` | Web server address |
 | `MODEL_CONTEXT_WINDOW` | Context window for the default model |
+| `TOOLLOOM_MAX_DEPTH` | How deep [subagents](extending.md#toolloom-as-a-subagent) may nest (default 2) |
+| `TOOLLOOM_DEPTH` | Set by `toolloom agent-server` for what it starts; don't set it yourself |
 | `NO_COLOR` | Disable colour in the terminal |
 
 ## System prompt and instructions
@@ -133,7 +182,8 @@ The system prompt is assembled on every step from:
 
 1. the base prompt, which tells the agent to work skills-first and in Python, or your
    own version in `~/.toolloom/system_prompt.md`,
-2. the environment: workspace, OS, date and which common programs are installed,
+2. the environment: workspace, OS, date, the kernel's Python interpreter and the
+   command that installs packages into it, and which common programs are installed,
 3. the built-in tools' guidance and the Code Mode API,
 4. the skills and toolbox modules found,
 5. instruction files: `~/.toolloom/AGENTS.md`, then the project's `AGENTS.md`,

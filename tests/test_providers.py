@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from toolloom.llm.anthropic import AnthropicProvider, to_anthropic_messages
 from toolloom.llm.fake import FakeProvider
@@ -89,6 +90,22 @@ async def test_openai_http_error_is_redacted_and_typed():
         raise AssertionError("expected ProviderError")
 
 
+@pytest.mark.parametrize(("adapter", "partial"), [
+    (OpenAIProvider, {"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "function": {"name": "write", "arguments": "{}"}}
+    ]}}]}),
+    (AnthropicProvider, {"type": "content_block_start", "index": 0,
+                         "content_block": {"type": "tool_use", "id": "c1", "name": "write"}}),
+])
+async def test_incomplete_stream_cannot_complete_a_tool_call(adapter, partial):
+    p = adapter(name="test", base_url="http://x", client=client(sse(partial)))
+    try:
+        with pytest.raises(ProviderError, match="stream ended"):
+            await run(p)
+    finally:
+        await p.aclose()
+
+
 def test_openai_message_conversion_roundtrip_shape():
     msgs = [
         Message(role="user", content="q"),
@@ -168,5 +185,11 @@ async def test_gateway_resolves_provider_prefix_and_context_window():
     assert gw.resolve("deepseek/x") == (a, "deepseek/x")
     assert gw.resolve(None) == (a, "fake")
     assert await gw.context_window("fake") == 1234
+    # a configured window matches the model however it is spelled
+    gw = Gateway({"fake": a, "local": b}, default_provider="fake", default_model="fake",
+                 context_windows={"fake:m1": 111, "m2": 222, "local:m3": 333})
+    assert await gw.context_window("m1") == 111
+    assert await gw.context_window("fake:m2") == 222
+    assert await gw.context_window("local:m3") == 333
     refs = {m.id for m in await gw.list_models()}
     assert refs == {"fake", "local:fake"}

@@ -6,7 +6,9 @@ import ast
 import datetime as _dt
 import platform
 import re
+import shlex
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -124,6 +126,19 @@ def available_programs() -> str:
     return line + " (checked just now; no need to re-probe)"
 
 
+def kernel_python(python: str | None) -> str:
+    """Which interpreter the `python` tool runs, and how to add packages to it. The
+    default is ToolLoom's own venv, which uv creates without pip, and a bare
+    `uv pip install` would pick a different Python."""
+    exe = python or sys.executable
+    version = f" (Python {platform.python_version()})" if exe == sys.executable else ""
+    if shutil.which("uv"):
+        install = f"uv pip install --python {shlex.quote(exe)} <package>"
+    else:
+        install = f"{shlex.quote(exe)} -m pip install <package>"
+    return f"- `python` tool interpreter: {exe}{version} · install packages with `{install}`"
+
+
 BASE = """\
 You are ToolLoom, an autonomous coding agent. You work inside the user's workspace and get things done with tools: inspect before you change, change in small verified steps, and finish the job rather than describing it.
 
@@ -147,13 +162,15 @@ def build_system_prompt(
     toolbox: list[tuple[str, str, Path]],
     extra: str | None = None,
     base: str | None = None,
+    python: str | None = None,
 ) -> str:
     sections = [(base or BASE).strip()]
     sections.append(
         "# Environment\n"
         f"- Workspace root: {workspace}\n"
-        f"- OS: {platform.system()} {platform.release()} · Python {platform.python_version()}\n"
+        f"- OS: {platform.system()} {platform.release()}\n"
         f"- Date: {_dt.date.today().isoformat()}\n"
+        + kernel_python(python) + "\n"
         + available_programs()
     )
     for name, text in tool_guidance:

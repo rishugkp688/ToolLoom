@@ -13,12 +13,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+import anyio
+
 CHILD = Path(__file__).with_name("_kernel_child.py")
 MAX_CAPTURE_BYTES = 4_000_000
 
 # (server, tool, args) -> (ok, value_or_error)
 ToolCaller = Callable[[str, str, dict[str, Any]], Awaitable[tuple[bool, Any]]]
-ToolIndex = Callable[[], dict[str, dict[str, list[str]]]]
+ToolIndex = Callable[[], dict[str, dict[str, list[Any]]]]
 
 
 class Kernel:
@@ -58,6 +60,7 @@ class Kernel:
             "PYTHONUNBUFFERED": "1",
             "PYTHONIOENCODING": "utf-8",
             "TOOLLOOM_PYTHONPATH": json.dumps(self.extra_paths),
+            "TOOLLOOM_KERNEL_TMP": str(self._tmp),  # sh() records its process groups here
         }
         kwargs: dict[str, Any] = {}
         if os.name == "posix":
@@ -116,7 +119,18 @@ class Kernel:
                     True,
                 )
             except asyncio.CancelledError:
-                await asyncio.shield(self._interrupt())
+                # Finish the interrupt before the lock is released, or the next cell
+                # would read the kernel's pipe alongside it. A plain task.cancel()
+                # arrives once (asyncio.shield covers it); an anyio cancel scope (an
+                # MCP request cancelled by notifications/cancelled) re-cancels every
+                # await, so it needs a shielded scope.
+                interrupt = asyncio.ensure_future(self._interrupt())
+                with anyio.CancelScope(shield=True):
+                    while not interrupt.done():
+                        try:
+                            await asyncio.shield(interrupt)
+                        except asyncio.CancelledError:
+                            pass
                 raise
             except (EOFError, ConnectionError, BrokenPipeError):
                 code_ = self._proc.returncode if self._proc else None
@@ -154,7 +168,10 @@ class Kernel:
             return
         if os.name == "posix":
             try:
-                os.killpg(proc.pid, signal.SIGINT)
+                # Only the kernel process: a running sh() child is killed by subprocess.run
+                # when KeyboardInterrupt unwinds it, while bg() jobs (same process group)
+                # keep running.
+                os.kill(proc.pid, signal.SIGINT)
                 saved, self.call_tool = self.call_tool, None
                 try:
                     await asyncio.wait_for(self._serve_until_done(), 3)
@@ -181,6 +198,18 @@ class Kernel:
         except (ProcessLookupError, PermissionError):
             proc.kill()
         await proc.wait()
+        self._kill_sh_groups()
+
+    def _kill_sh_groups(self) -> None:
+        """sh() runs each command in its own process group, outside the kernel's, and
+        leaves a marker here while it runs; kill those groups along with the kernel."""
+        for marker in self._tmp.glob("sh-*.pgid"):
+            try:
+                if os.name == "posix":
+                    os.killpg(int(marker.read_text()), signal.SIGKILL)
+            except (ValueError, OSError):
+                pass
+            marker.unlink(missing_ok=True)
 
     async def restart(self) -> None:
         await self.kill()

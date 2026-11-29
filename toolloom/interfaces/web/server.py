@@ -11,7 +11,7 @@ import asyncio
 import base64
 import inspect
 import json
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +23,18 @@ from ...config import Config
 from ...core import skills as skill_store
 from ...core.prompt import BASE as DEFAULT_PROMPT
 from ...core.runtime import AgentSession, Runtime
-from ...llm.types import Image
+from ...llm.types import EFFORTS, Image
 from . import files
 
 STATIC = Path(__file__).with_name("static")
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def _hostname(host_header: str) -> str:
+    """The host part of a Host header: "localhost:8000" -> "localhost", "[::1]:80" -> "[::1]"."""
+    if host_header.startswith("["):
+        return host_header.split("]", 1)[0] + "]"
+    return host_header.rsplit(":", 1)[0]
 
 
 class RunState:
@@ -63,8 +71,9 @@ class WebApp:
 
         async def worker() -> None:
             try:
-                async for event in live.run(text, images):
-                    await state.push(event)
+                async with aclosing(live.run(text, images)) as events:
+                    async for event in events:
+                        await state.push(event)
             except asyncio.CancelledError:
                 await state.push({"type": "done", "stop_reason": "interrupted"})
             except Exception as exc:  # noqa: BLE001
@@ -78,11 +87,14 @@ class WebApp:
         live.task = asyncio.create_task(worker())
 
 
-def create_app(config: Config | None = None, runtime: Runtime | None = None) -> FastAPI:
+def create_app(
+    config: Config | None = None, runtime: Runtime | None = None, *, workspace: Path | None = None
+) -> FastAPI:
+    default_workspace = (workspace or Path.cwd()).resolve()
     if runtime is None:
         from ...config import load_config
 
-        runtime = Runtime(config or load_config())
+        runtime = Runtime(config or load_config(default_workspace))
     web = WebApp(runtime)
     cfg = runtime.config
 
@@ -100,8 +112,8 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
     async def local_only(request: Request, call_next):
         # Blocks DNS-rebinding and cross-site requests from web pages you visit:
         # this server can run code, so only this origin may drive it.
-        host = (request.headers.get("host") or "").rsplit(":", 1)[0]
-        if host not in allowed_hosts and cfg.host in ("127.0.0.1", "localhost"):
+        host = _hostname(request.headers.get("host") or "")
+        if host not in allowed_hosts and cfg.host in LOOPBACK:
             return JSONResponse({"detail": "forbidden host"}, 403)
         origin = request.headers.get("origin")
         if origin and origin.split("://", 1)[-1] != request.headers.get("host"):
@@ -122,7 +134,9 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
     async def get_config():
         return {
             "model": runtime.gateway.default_model,
-            "workspace": str(Path.cwd()),
+            "effort": cfg.effort,
+            "efforts": list(EFFORTS),
+            "workspace": str(default_workspace),
             "home": str(cfg.home),
         }
 
@@ -135,6 +149,7 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
                 "provider": m.provider,
                 "context_window": m.context_window,
                 "label": m.label,
+                "efforts": list(m.efforts) if m.efforts is not None else None,
             }
             for m in items
         ]
@@ -146,20 +161,28 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
     @app.post("/api/sessions")
     async def create(request: Request):
         data = await body(request)
-        workspace = Path(data.get("workspace") or Path.cwd()).expanduser()
+        workspace = Path(data.get("workspace") or default_workspace).expanduser()
         if not workspace.is_absolute():
             raise HTTPException(422, "workspace must be an absolute path")
         live = await runtime.open(workspace=workspace, model=data.get("model") or None)
+        if "effort" in data:  # explicit, so null/"default" means the provider's default
+            try:
+                live.set_effort(data["effort"])
+            except ValueError as exc:
+                await runtime.close_session(live.id)
+                raise HTTPException(422, str(exc)) from exc
         return live.info()
 
     @app.get("/api/sessions/{sid}")
     async def get_session(sid: str):
         live = await web.live(sid)
+        # Load the model list first: it decides the model's effort levels in info().
+        window = await runtime.gateway.context_window(live.agent.model)
         info = live.info()
         info["messages"] = [m.to_dict() for m in live.session.messages]
         info["summary"] = live.session.compaction.summary if live.session.compaction else None
         info["running"] = web.running(sid)
-        info["context_window"] = await runtime.gateway.context_window(live.agent.model)
+        info["context_window"] = window
         state = web.runs.get(sid)
         info["last_seq"] = len(state.events) if state else 0
         info["git_branch"] = files.git_branch(live.workspace)
@@ -252,8 +275,9 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
             from ...tools.builtin import INSTRUCTIONS, create_server
             from ...tools.kernel import Kernel
 
-            server = create_server(Path.cwd(), Kernel(Path.cwd()))
-            listed = await server.list_tools()
+            kernel = Kernel(Path.cwd())  # never started; only the tool schemas are needed
+            listed = await create_server(Path.cwd(), kernel).list_tools()
+            await kernel.close()
             builtin_cache["tools"] = [
                 {"name": t.name, "description": inspect.cleandoc(t.description or ""),
                  "schema": t.inputSchema} for t in listed
@@ -271,7 +295,7 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
     async def ws_for(sid: str | None) -> Path:
         if sid:
             return (await web.live(sid)).workspace
-        return Path.cwd()
+        return default_workspace
 
     def skill_errors(fn):
         try:
@@ -482,7 +506,17 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
             raise HTTPException(422, "model is required")
         live = await web.live(sid)
         live.set_model(model)
-        return {"model": model}
+        await runtime.gateway.context_window(model)  # loads the model list for effort_info
+        return {"model": model, **live.effort_info()}
+
+    @app.post("/api/sessions/{sid}/effort")
+    async def set_effort(sid: str, request: Request):
+        effort = (await body(request)).get("effort")  # null or "default" for the provider's
+        live = await web.live(sid)
+        try:
+            return {"effort": live.set_effort(effort), **live.effort_info()}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.post("/api/sessions/{sid}/compact")
     async def compact(sid: str, request: Request):
@@ -506,12 +540,16 @@ def create_app(config: Config | None = None, runtime: Runtime | None = None) -> 
     return app
 
 
-def run_web(config: Config, host: str | None = None, port: int | None = None) -> None:
+def run_web(
+    config: Config, host: str | None = None, port: int | None = None,
+    *, workspace: Path | None = None,
+) -> None:
     import uvicorn
 
-    host = host or config.host
-    port = port or config.port
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        print(f"WARNING: binding to {host}. Anyone who can reach it can run code as you.")
-    print(f"ToolLoom web UI → http://{host}:{port}")
-    uvicorn.run(create_app(config), host=host, port=port, log_level="warning")
+    host = config.host = host or config.host  # the Host check follows the real address
+    port = config.port = port or config.port
+    if host not in LOOPBACK:
+        print(f"WARNING: binding to {host}. Anyone who can reach it can run code as you.",
+              flush=True)
+    print(f"ToolLoom web UI → http://{host}:{port}", flush=True)
+    uvicorn.run(create_app(config, workspace=workspace), host=host, port=port, log_level="warning")

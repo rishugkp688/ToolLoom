@@ -5,9 +5,15 @@ from __future__ import annotations
 import json
 
 from fastapi.testclient import TestClient
+from mcp.shared.memory import create_connected_server_and_client_session
 
+from toolloom.__main__ import main
+from toolloom.config import load_config
 from toolloom.interfaces.web.server import create_app
 from toolloom.llm.fake import call
+from toolloom.tools.hub import Connection
+
+from .conftest import calc_server
 
 
 def events_from(client, sid):
@@ -106,3 +112,66 @@ def test_web_mcp_server_management(make_runtime, workspace, tmp_path):
         assert client.get("/api/mcp").json() == []
         servers = client.get(f"/api/sessions/{sid}").json()["servers"]
         assert not any(s["name"] == "echo" for s in servers)
+
+
+async def test_global_server_edits_preserve_project_overrides(make_runtime, tmp_path, workspace, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("TOOLLOOM_HOME", str(home))
+    monkeypatch.chdir(workspace)
+    common = {"url": "https://example.invalid/mcp"}
+    (home / "config.json").write_text(json.dumps({"mcpServers": {"calc": common}}))
+    local = {**common, "headers": {"X-Project": "local"}}
+    folder = workspace / ".toolloom"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"mcpServers": {
+        "calc": local, "local-only": common, "workspace": common,
+    }}))
+    original_open = Connection._open
+
+    async def open_memory(self, stack):
+        if self.spec.url:
+            return await stack.enter_async_context(
+                create_connected_server_and_client_session(calc_server()._mcp_server)
+            )
+        return await original_open(self, stack)
+
+    monkeypatch.setattr(Connection, "_open", open_memory)
+    rt = make_runtime(config=load_config(workspace), servers=[])
+    try:
+        project = await rt.open(workspace=workspace)
+        other = await rt.open(workspace=tmp_path / "other")
+        local_conn = project.hub.connections["calc"]
+        assert local_conn.spec.headers == local["headers"]
+        assert local_conn is not other.hub.connections["calc"]
+        assert "local-only" not in other.hub.connections
+        assert {t.name for t in project.hub.tool_specs()} == {"edit", "python", "read", "write"}
+        await rt.set_server("calc", {**common, "timeout": 10})
+        assert project.hub.connections["calc"] is local_conn and local_conn.session is not None
+        assert other.hub.connections["calc"].spec.timeout == 10
+        saved = json.loads((home / "config.json").read_text())
+        assert saved["mcpServers"] == {"calc": {**common, "timeout": 10}}
+        await rt.remove_server("calc")
+        assert "calc" not in other.hub.connections
+        assert project.hub.connections["calc"] is local_conn
+    finally:
+        await rt.aclose()
+
+
+def test_web_launch_flags_reach_server_defaults(tmp_path, workspace, monkeypatch):
+    monkeypatch.setenv("TOOLLOOM_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TOOLLOOM_EFFORT", "high")
+    monkeypatch.setenv("TOOLLOOM_PROVIDER", "ollama")
+
+    def serve(app, **kwargs):
+        with TestClient(app) as client:
+            config = client.get("/api/config").json()
+            assert config["workspace"] == str(workspace)
+            assert config["model"] == "ollama:test" and config["effort"] is None
+            info = client.post("/api/sessions", json={}).json()
+            assert info["workspace"] == str(workspace) and info["model"] == "ollama:test"
+            assert client.get("/api/skills").json()["workspace"] == str(workspace)
+
+    monkeypatch.setattr("uvicorn.run", serve)
+    assert main(["web", "-C", str(workspace), "-m", "ollama:test", "-e", "default"]) == 0

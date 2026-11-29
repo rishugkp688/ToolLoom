@@ -9,7 +9,7 @@ servers cover the rest.
 
 ![ToolLoom web UI: the agent fixes a failing test, showing its tool calls and the diff of its edit](docs/images/chat-dark.png)
 
-The agent has exactly four tools, `read`, `write`, `edit` and `python`, served by an
+The agent has four built-in tools, `read`, `write`, `edit` and `python`, served by an
 ordinary MCP server. `python` is a persistent kernel, and everything else is built on
 it:
 
@@ -31,7 +31,7 @@ spot, and it saves what worked as a skill so the next session starts with it.
 
 - **Python instead of a pile of tools.** A persistent kernel replaces a shell tool,
   a grep tool, a fetch tool and the rest. The model chains many steps in one cell,
-  and only what it prints enters the context.
+  and receives the cell's output, including its final expression and any images it shows.
 - **Skills are first-class.** Any `SKILL.md` folder in `.toolloom/skills/` or
   `.claude/skills/` (in the project or your home folder) is listed for the agent and
   usable from Python with `skill(name)`: read its instructions, run its scripts, or
@@ -72,6 +72,7 @@ uv run toolloom               # interactive terminal session in the current fold
 uv run toolloom -p "make the tests pass"     # one-shot; exits 1 if the run fails
 uv run toolloom web           # web UI at http://127.0.0.1:8000
 uv run toolloom agent-server  # subagent MCP server for Claude Code, Codex or ToolLoom
+uv run toolloom mcp-server    # the four built-in tools as a plain MCP server
 ```
 
 To install it as a command available everywhere:
@@ -90,21 +91,24 @@ OpenRouter…) and with Anthropic's Messages API. See
 | --- | --- |
 | `-C <dir>` | Work in another folder (default: the current one) |
 | `-m <model>` | Pick a model; `provider:model` picks a provider too, e.g. `ollama:qwen3:8b` |
-| `-p "<prompt>"` | Run one prompt and exit |
+| `-e <level>` | Reasoning effort: `low`, `medium`, `high`, `xhigh`, `max` or `default` |
+| `-p "<prompt>"` | Run one prompt and exit. A provider error or an unfinished turn (such as hitting the step limit) exits with status 1 |
 | `-i <image>` | Attach an image to the `-p` prompt (repeatable) |
 | `-c` | Continue the most recent session in this folder |
 | `-r <id>` | Resume a session by id |
 | `--confirm` | Ask before each tool call except `read` |
 
 In the REPL: `/help`, `/new`, `/sessions`, `/resume <id>`, `/model [id]`, `/models`,
-`/compact [focus]`, `/tools`, `/skills`, `/exit`. End a line with `\` to continue it.
+`/effort [level]`, `/compact [focus]`, `/tools`, `/skills`, `/exit`. End a line with `\` to continue it.
 Ctrl-C stops a running turn.
 
 ## Web UI
 
 ![The inspector panel showing the files the agent changed in this session](docs/images/inspector-light.png)
 
-`toolloom web` serves a no-build vanilla-JS interface on `127.0.0.1`:
+`toolloom web` serves a no-build vanilla-JS interface on `127.0.0.1`.
+Use `toolloom web -C /path/to/project -m provider:model -e high` to set the
+server defaults. The browser also remembers your recent workspace and model.
 
 - Streaming replies with collapsible reasoning, and tool calls shown in order with
   diffs for edits, terminal output for commands and chips for Code Mode calls.
@@ -114,7 +118,8 @@ Ctrl-C stops a running turn.
   context-window usage, and the connected MCP servers, skills and toolbox.
 - `Ctrl/⌘ K` command palette, `/` commands, `@file` mentions, drag-and-drop
   attachments (attached images go straight to the model, and images the agent looks
-  at appear in its tool calls) and a searchable model picker.
+  at appear in its tool calls), a searchable model picker and a reasoning-effort
+  picker next to it.
 - Settings for MCP servers (including importing Claude Desktop JSON), skills
   (install from a zip, a `SKILL.md` or a GitHub URL; create, edit, delete), and the
   system prompt, with a preview of the full assembled prompt.
@@ -138,10 +143,10 @@ Ctrl-C stops a running turn.
 
 ```
 toolloom/
-  llm/          LLM gateway: neutral message types, OpenAI and Anthropic adapters, routing
+  llm/          LLM gateway: neutral types, one adapter per API (OpenAI, Anthropic, Command Code), routing
   tools/        the built-in MCP server, the Python kernel (with skill and image helpers), the MCP hub
   core/         the agent loop, context management, sessions, system prompt, runtime
-  interfaces/   the terminal REPL and the web UI
+  interfaces/   the terminal REPL, the web UI and the subagent MCP server
 tests/          offline tests: fake provider, real MCP sessions, real kernel
 docs/           the documentation above
 ```
