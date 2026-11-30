@@ -44,6 +44,7 @@ class Kernel:
         self._lock = asyncio.Lock()
         self._tmp = Path(tempfile.mkdtemp(prefix="toolloom-kernel-"))
         self._cells = 0
+        self._reaping: asyncio.Future | None = None  # a killed kernel not yet waited for
         # images the last cell passed to show(), as {"media_type", "data"} dicts
         self.images: list[dict[str, str]] = []
 
@@ -103,10 +104,11 @@ class Kernel:
             await self.start()
             self._cells += 1
             out_path = self._tmp / f"cell-{self._cells}.out"
-            await self._write(
-                {"op": "exec", "code": code, "out": str(out_path), "tools": self.tool_index()}
-            )
             try:
+                # Inside the try: a kernel that died since the last cell breaks the pipe.
+                await self._write(
+                    {"op": "exec", "code": code, "out": str(out_path), "tools": self.tool_index()}
+                )
                 done = await asyncio.wait_for(self._serve_until_done(), timeout)
                 output, failed = _read_capture(out_path), bool(done.get("error"))
                 self.images = list(done.get("images") or [])
@@ -168,9 +170,8 @@ class Kernel:
             return
         if os.name == "posix":
             try:
-                # Only the kernel process: a running sh() child is killed by subprocess.run
-                # when KeyboardInterrupt unwinds it, while bg() jobs (same process group)
-                # keep running.
+                # Only the kernel process: a running sh() child is killed by sh() when
+                # KeyboardInterrupt unwinds it, while bg() jobs keep running.
                 os.kill(proc.pid, signal.SIGINT)
                 saved, self.call_tool = self.call_tool, None
                 try:
@@ -184,26 +185,31 @@ class Kernel:
 
     async def kill(self) -> None:
         proc, self._proc = self._proc, None
-        if proc is None or proc.returncode is not None:
-            return
-        try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                )
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        await proc.wait()
-        self._kill_sh_groups()
+        if proc is not None and proc.returncode is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        check=False,
+                    )
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            self._kill_sh_groups()
+            # Reaped in its own task: if this kill is cancelled mid-wait, the next
+            # kill() or close() still finishes it instead of leaking the process.
+            self._reaping = asyncio.ensure_future(proc.wait())
+        if self._reaping is not None:
+            await asyncio.shield(self._reaping)
+            self._reaping = None
 
     def _kill_sh_groups(self) -> None:
-        """sh() runs each command in its own process group, outside the kernel's, and
-        leaves a marker here while it runs; kill those groups along with the kernel."""
-        for marker in self._tmp.glob("sh-*.pgid"):
+        """sh() and bg() run each command in its own process group, outside the
+        kernel's, and leave a marker here while it runs; kill those groups along with
+        the kernel."""
+        for marker in self._tmp.glob("*.pgid"):
             try:
                 if os.name == "posix":
                     os.killpg(int(marker.read_text()), signal.SIGKILL)

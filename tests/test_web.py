@@ -175,3 +175,15 @@ def test_web_launch_flags_reach_server_defaults(tmp_path, workspace, monkeypatch
 
     monkeypatch.setattr("uvicorn.run", serve)
     assert main(["web", "-C", str(workspace), "-m", "ollama:test", "-e", "default"]) == 0
+
+
+def test_web_raw_files_cannot_script_the_ui_origin(make_runtime, workspace):
+    (workspace / "logo.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg">'
+                                        "<script>fetch('/api/sessions')</script></svg>")
+    rt = make_runtime()
+    with TestClient(create_app(runtime=rt)) as client:
+        sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
+        r = client.get(f"/api/sessions/{sid}/raw", params={"path": "logo.svg"})
+        assert r.status_code == 200
+        assert r.headers["content-security-policy"].startswith("sandbox")
+        assert r.headers["x-content-type-options"] == "nosniff"

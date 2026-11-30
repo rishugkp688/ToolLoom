@@ -204,10 +204,12 @@ class Agent:
 
             message = completion.message
             self.session.append(message)
-            if completion.usage.context_tokens:
-                self.context.calibrate(system, view, completion.usage.context_tokens)
             answered: set[str] = set()
+            # Everything after the append runs under the guard below, so the recorded
+            # tool calls always get their results.
             try:
+                if completion.usage.context_tokens:
+                    self.context.calibrate(system, view, completion.usage.context_tokens)
                 yield {
                     "type": "assistant",
                     "message": message.to_dict(),
@@ -224,9 +226,14 @@ class Agent:
                     result = await self._call(call)
                     answered.add(call.id)
                     yield result
-            except BaseException:
-                # Cancelled mid-call, or the consumer closed this generator at a yield
-                # (GeneratorExit): every tool call still gets exactly one result.
+            except BaseException as exc:
+                # Cancelled mid-call, the consumer closed this generator at a yield
+                # (GeneratorExit), or a bug: every tool call still gets exactly one result.
+                interrupted = (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)
+                reason = (
+                    "[interrupted by the user]" if isinstance(exc, interrupted)
+                    else f"[not run: internal error ({type(exc).__name__})]"
+                )
                 for pending in message.tool_calls:
                     if pending.id not in answered:
                         self.session.append(
@@ -234,7 +241,7 @@ class Agent:
                                 role="tool",
                                 tool_call_id=pending.id,
                                 name=pending.name,
-                                content="[interrupted by the user]",
+                                content=reason,
                                 is_error=True,
                             )
                         )

@@ -110,9 +110,11 @@ Details worth knowing:
 
 - **Every tool call gets exactly one recorded result.** If the user interrupts while
   tools are pending, or the interface stops reading the event stream mid-batch, each
-  pending call is recorded with an explicit `[interrupted by the user]` error. If the
-  process dies mid-call, loading the session adds `[interrupted: no result was recorded]` results, so the transcript
-  stays valid for every provider.
+  pending call is recorded with an explicit `[interrupted by the user]` error (or
+  `[not run: internal error (…)]` if a bug in ToolLoom ends the turn). If the process
+  dies mid-call, loading the session to continue it adds
+  `[interrupted: no result was recorded]` results, so the transcript stays valid for
+  every provider.
 - **Interrupts reach the tool.** The MCP client doesn't tell a server when its caller
   gives up, so when a turn is stopped mid-call `ToolHub` sends MCP's
   `notifications/cancelled` for that request. The server cancels the handler: the
@@ -122,6 +124,9 @@ Details worth knowing:
   start of the next step, never in the middle of tool calls.
 - **Output limit.** If a reply is cut off by the output token limit, the agent asks
   the model to continue, up to `auto_continue` times (default 2).
+- **Step limit.** After `max_steps` model calls, the agent makes one more call that
+  asks for a progress report (done, remaining, how to continue). Any tool call in that
+  reply is recorded as not run, and the turn ends with `max_steps`.
 - **Context overflow.** If the provider rejects the request as too long, the agent
   compacts once and retries. A rate limit (429) is never mistaken for one, even when
   its message mentions tokens.
@@ -288,10 +293,10 @@ at a per-cell capture file, so `print` and subprocess output are both captured.
   different interpreter than ToolLoom (the `python` setting).
 - `.toolloom/tools/` (project) and `~/.toolloom/tools/` (global) are on `sys.path`,
   so saved helper modules are importable.
-- `sh()` runs each command in its own process group, so its timeout, or an
-  interrupt, kills everything the command started, not just the shell. While it runs
-  it leaves a marker naming the group in the kernel's temporary folder, so the host
-  can kill that group too when it kills the kernel.
+- `sh()` and `bg()` run each command in its own process group, so a timeout, an
+  interrupt or `.stop()` ends everything the command started, not just the shell.
+  While a command runs it leaves a marker naming the group in the kernel's temporary
+  folder, so the host can kill that group too when it kills the kernel.
 - A cell timeout kills the kernel and everything it started (its state is lost and the
   result says so). Interrupting a turn sends SIGINT to the kernel process only, so
   its state and any `bg()` jobs survive, and kills the kernel only if the cell

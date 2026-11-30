@@ -21,7 +21,7 @@ These names are always available:
 | Name | What it does |
 | --- | --- |
 | `sh(cmd, timeout=None, quiet=False, cwd=None)` | Run a shell command, print its combined output, return a result with `.code`, `.out` and `.ok`. On timeout it kills the command and everything it started and returns a failed result with the output so far |
-| `bg(cmd, name=None, cwd=None)` | Start a long-running process; returns a handle with `.tail(n)`, `.wait_for(text, timeout)`, `.stop()` and `.alive` |
+| `bg(cmd, name=None, cwd=None)` | Start a long-running process, logged to `.toolloom/bg/<name>.log`; returns a handle with `.tail(n)`, `.wait_for(text, timeout)`, `.stop()` (ends the command and everything it started) and `.alive` |
 | `jobs()` | Every background process started in this kernel |
 | `skills()` | Every skill available here, highest priority first |
 | `skill(name)` | One skill, as a `Skill` object (see below) |

@@ -153,9 +153,9 @@ class Message:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        return {k: v for k, v in data.items() if v not in (None, [], "", False)} | {
-            "role": self.role
-        }
+        # `is False`, not `== False`: a 0 (say duration_ms=0) is a value worth keeping.
+        empty = [k for k, v in data.items() if v is None or v is False or v in ([], "")]
+        return {k: v for k, v in data.items() if k not in empty} | {"role": self.role}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Message:

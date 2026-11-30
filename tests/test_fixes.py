@@ -196,3 +196,93 @@ async def test_closing_the_run_mid_reply_keeps_the_partial_text(make_runtime, wo
     assert last.role == "assistant" and last.content == "a long reply"
     assert last.stop_reason == "interrupted"
     await rt.aclose()
+
+
+async def test_bg_stop_ends_everything_the_command_started(workspace):
+    k = Kernel(workspace)
+    try:
+        # A compound command keeps the shell as the parent of `sleep`; stopping only
+        # the shell would leave the sleep (a dev server, in real use) running.
+        out, err = await k.execute("j = bg('sleep 300; echo never', name='srv')\nj.pid")
+        assert not err, out
+        pgid = int(out)
+        await k.execute("j.stop()")
+        assert await _group_gone(pgid)
+    finally:
+        await k.close()
+
+
+async def test_killing_the_kernel_also_ends_bg_jobs(workspace):
+    k = Kernel(workspace)
+    out, err = await k.execute("bg('sleep 300; echo never', name='srv').pid")
+    assert not err, out
+    await k.close()
+    assert await _group_gone(int(out))
+
+
+async def _group_gone(pgid: int, wait: float = 5.0) -> bool:
+    import os
+
+    for _ in range(int(wait / 0.1)):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+async def test_a_kernel_that_died_between_cells_is_reported_and_restarted(workspace):
+    k = Kernel(workspace)
+    try:
+        await k.execute("x = 1")
+        real_write = k._write
+
+        async def broken_pipe(_obj):
+            k._write = real_write
+            raise BrokenPipeError
+
+        k._write = broken_pipe
+        out, failed = await k.execute("x")
+        assert failed and "kernel process died" in out
+        assert await k.execute("1 + 1") == ("2\n", False)  # a fresh kernel
+    finally:
+        await k.close()
+
+
+async def test_parallel_python_calls_keep_their_own_images(workspace):
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    png = (b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    (workspace / "a.png").write_bytes(png)
+    server = create_server(workspace)
+    try:
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
+            shows, plain = await asyncio.gather(
+                client.call_tool("python", {"code": "import time; show('a.png'); time.sleep(0.3)"}),
+                client.call_tool("python", {"code": "'no image here'"}),
+            )
+    finally:
+        await server.kernel.close()  # the in-memory transport cancels the server's lifespan
+    assert [c.type for c in shows.content] == ["text", "image"]
+    assert [c.type for c in plain.content] == ["text"]
+
+
+def test_message_dict_keeps_zero_values():
+    m = Message(role="tool", tool_call_id="c1", content="ok", duration_ms=0)
+    assert m.to_dict()["duration_ms"] == 0
+    assert Message.from_dict(m.to_dict()).duration_ms == 0
+    assert "is_error" not in m.to_dict() and "images" not in m.to_dict()
+
+
+async def test_a_cancelled_kill_is_finished_by_close(workspace):
+    k = Kernel(workspace)
+    await k.execute("1")
+    proc = k._proc
+    task = asyncio.create_task(k.kill())
+    await asyncio.sleep(0)  # the kill signal is sent; now cancel it while it waits
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await k.close()
+    assert proc.returncode is not None  # reaped, not leaked

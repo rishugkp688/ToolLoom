@@ -5,7 +5,7 @@ User code never sees those pipes: fd 0 is /dev/null and fds 1/2 point at a
 per-execution capture file, so ``print`` and subprocesses are both captured.
 
 host -> kernel  {"op": "exec", "code": str, "out": path,
-                 "tools": {py_server: {py_tool: [server, tool, {py_arg: arg}]}}}
+                 "tools": {py_server: {py_tool: [server, tool, {py_arg: arg}, [py_arg]]}}}
 kernel -> host  {"op": "call", "id": n, "server": str, "tool": str, "args": {...}}
 host -> kernel  {"op": "result", "id": n, "ok": bool, "value": any, "error": str}
 kernel -> host  {"op": "done", "error": bool, "images": [{"media_type", "data"}]}
@@ -172,16 +172,7 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
         stderr=subprocess.STDOUT,
         start_new_session=posix,
     )
-    # Tell the host about the group: if it kills the kernel, it kills this group too.
-    marker = None
-    track = os.environ.get("TOOLLOOM_KERNEL_TMP")
-    if posix and track:
-        marker = os.path.join(track, f"sh-{proc.pid}.pgid")
-        try:
-            with open(marker, "w") as f:
-                f.write(str(proc.pid))
-        except OSError:
-            marker = None
+    marker = _track_group(proc, "sh")
     timed_out = False
     try:
         try:
@@ -199,11 +190,7 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
         proc.wait()
         raise
     finally:
-        if marker:
-            try:
-                os.unlink(marker)
-            except OSError:
-                pass
+        _untrack_group(marker)
     out = out or ""
     if timed_out:
         out += ("" if not out or out.endswith("\n") else "\n") + (
@@ -214,14 +201,37 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
     return ShellResult(proc.returncode, out)
 
 
-def _kill_group(proc):
+def _kill_group(proc, sig=signal.SIGKILL):
     try:
         if os.name == "posix":
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, sig)
         else:
             proc.kill()
     except (ProcessLookupError, PermissionError, OSError):
         pass
+
+
+def _track_group(proc, kind):
+    """Commands run in their own process group, outside the kernel's. Leave a marker
+    naming the group so the host can kill it too when it kills the kernel."""
+    track = os.environ.get("TOOLLOOM_KERNEL_TMP")
+    if os.name != "posix" or not track:
+        return None
+    marker = os.path.join(track, f"{kind}-{proc.pid}.pgid")
+    try:
+        with open(marker, "w") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        return None
+    return marker
+
+
+def _untrack_group(marker):
+    if marker:
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
 
 
 # --- background processes -------------------------------------------------------------
@@ -232,8 +242,9 @@ _jobs = {}
 class BgProcess:
     """A long-running command (dev server, watcher…). Output goes to a log file."""
 
-    def __init__(self, name, cmd, proc, log):
+    def __init__(self, name, cmd, proc, log, marker=None):
         self.name, self.cmd, self.proc, self.log = name, cmd, proc, log
+        self._marker = marker
 
     @property
     def alive(self):
@@ -265,12 +276,16 @@ class BgProcess:
         return False
 
     def stop(self):
+        """Stop the command and everything it started (its whole process group)."""
         if self.alive:
-            self.proc.terminate()
+            _kill_group(self.proc, signal.SIGTERM)
             try:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                pass
+        _kill_group(self.proc)  # children that ignored SIGTERM or outlived the shell
+        self.proc.wait()
+        _untrack_group(self._marker)
         return self.proc.returncode
 
     def __repr__(self):
@@ -286,10 +301,14 @@ def bg(cmd, name=None, cwd=None):
     folder = os.path.join(_WORKSPACE, ".toolloom", "bg")
     os.makedirs(folder, exist_ok=True)
     log = os.path.join(folder, f"{name}.log")
-    out = open(log, "w", encoding="utf-8")  # noqa: SIM115 - owned by the child
+    out = open(log, "w", encoding="utf-8")  # noqa: SIM115 - closed once the child has it
+    # Its own process group, so stop() reaches what the shell started (a compound
+    # command keeps the shell as parent) and an interrupt of the cell doesn't.
     proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=out, stderr=subprocess.STDOUT)
-    _jobs[name] = BgProcess(name, cmd, proc, log)
+                            stdout=out, stderr=subprocess.STDOUT,
+                            start_new_session=os.name == "posix")
+    out.close()  # the child has its own copy
+    _jobs[name] = BgProcess(name, cmd, proc, log, _track_group(proc, "bg"))
     return _jobs[name]
 
 

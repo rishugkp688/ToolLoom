@@ -8,7 +8,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from toolloom.interfaces.mcp_agent import SUBAGENT_PROMPT, create_agent_server
 from toolloom.llm.fake import call
-from toolloom.llm.types import ProviderError
+from toolloom.llm.types import Message, ProviderError, ToolCall
 from toolloom.tools.hub import ServerSpec
 
 from .conftest import collect
@@ -193,6 +193,33 @@ async def test_delegate_returns_a_structured_outcome(make_runtime, workspace):
     await rt.aclose()
 
 
+async def test_agent_can_report_that_the_goal_was_not_met(make_runtime, workspace):
+    rt = make_runtime([
+        "The tests require two different outputs for the same input.\n\n"
+        "**OUTCOME: blocked: test_contract.py contradicts itself**",
+    ])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool("delegate", {"task": "make CI green"})
+        assert not result.isError  # a finished run with an answer, not a failure
+        out = result.structuredContent
+        assert out["status"] == "blocked" and out["stop_reason"] == "end_turn"
+        assert out["blocker"] == "test_contract.py contradicts itself"
+        assert out["report"] == "The tests require two different outputs for the same input."
+        assert "status: blocked: test_contract.py contradicts itself" in _text(result)
+        assert "OUTCOME:" in rt.fake.requests[0]["system"]  # the agent is told how to say so
+
+        rt.fake.queue("Done, all green.\nOUTCOME: done")
+        out = (await client.call_tool("delegate", {"task": "again"})).structuredContent
+        assert out["status"] == "completed" and out["blocker"] is None
+        assert out["report"] == "Done, all green."
+
+        rt.fake.queue("No verdict line at all.")  # models that skip the line still complete
+        out = (await client.call_tool("delegate", {"task": "again"})).structuredContent
+        assert out["status"] == "completed" and out["report"] == "No verdict line at all."
+    await rt.aclose()
+
+
 async def test_failed_delegation_is_an_error_with_a_diagnosis(make_runtime, workspace, monkeypatch):
     monkeypatch.delenv("FAKE_KEY", raising=False)
     rt = make_runtime([ProviderError("fake HTTP 401: Unauthorized", status=401)])
@@ -320,4 +347,52 @@ async def test_transcript_is_plain_text_and_instructions_name_the_defaults(make_
         sid = (await client.call_tool("delegate", {"task": "x"})).structuredContent["session_id"]
         log = await client.call_tool("transcript", {"session_id": sid})
         assert log.structuredContent is None and _text(log).startswith("user: x")
+    await rt.aclose()
+
+
+async def test_transcript_only_reads_a_session_it_does_not_run(make_runtime, workspace):
+    # A session another ToolLoom process is running, mid tool call: reading it must not
+    # append "interrupted" results or anything else to its file.
+    other = make_runtime()
+    session = other.store.create(workspace)
+    session.append(Message(role="user", content="go"))
+    session.append(Message(role="assistant", tool_calls=[ToolCall("c1", "python", {"code": "1"})]))
+    before = session.path.read_bytes()
+
+    rt = make_runtime()
+    rt.store = other.store
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        log = await client.call_tool("transcript", {"session_id": session.id})
+        assert "(no result)" in _text(log)
+    assert session.path.read_bytes() == before
+    await rt.aclose()
+
+
+async def test_eviction_spares_a_session_that_is_still_being_opened(
+    make_runtime, workspace, monkeypatch
+):
+    import toolloom.interfaces.mcp_agent as mcp_agent
+
+    monkeypatch.setattr(mcp_agent, "MAX_LIVE", 0)
+    rt = make_runtime()
+    server = create_agent_server(rt, workspace)
+    opening = await rt.open(workspace=workspace)  # opened, not yet claimed by its delegation
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        out = (await client.call_tool("delegate", {"task": "x"})).structuredContent
+    assert out["session_id"] not in rt.live  # idle delegations are still evicted
+    assert rt.live.get(opening.id) is opening and opening.hub.connections
+    await rt.aclose()
+
+
+async def test_a_task_that_cannot_start_has_every_outcome_field(make_runtime, workspace):
+    rt = make_runtime()
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool(
+            "delegate_parallel", {"tasks": ["ok", "bad"], "workspace_dirs": [".", "missing"]}
+        )
+    good, bad = result.structuredContent["result"]
+    assert bad["status"] == "failed" and bad["error"]["stage"] == "start"
+    assert set(bad) == set(good)
     await rt.aclose()

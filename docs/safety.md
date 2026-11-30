@@ -26,6 +26,9 @@ These protections are always on because they cost nothing in daily use:
   when bound to localhost (blocking DNS-rebinding attacks) and always checks the
   `Origin` header when present, and requires `application/json` for POST, PUT and
   PATCH requests.
+- **Workspace files can't script the UI.** The web UI serves workspace files (image
+  previews) with a sandboxing `Content-Security-Policy`, so an `.svg` or `.html` from
+  a cloned repository can't run script on the UI's origin and drive the API.
 - **API keys are hidden in provider errors** before they reach the screen or the
   transcript.
 - **Installed skills can't bring symlinks.** Installing a skill from a zip or a git

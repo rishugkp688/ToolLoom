@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import os
+import re
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,10 @@ End with a short report:
 - what you did and the outcome, with concrete evidence (test output, file:line, values);
 - anything you could not do or verify, stated plainly.
 Never claim success you did not check. Keep the report brief; your caller can inspect
-your transcript if it needs detail."""
+your transcript if it needs detail.
+Finish with one last line, exactly `OUTCOME: done` if the goal was fully achieved, or
+`OUTCOME: blocked: <reason in one line>` if it was not (contradictory requirements,
+missing access, a decision only the caller can make)."""
 
 INSTRUCTIONS = """\
 ToolLoom subagent: `delegate` runs a coding agent on a self-contained task and returns
@@ -56,6 +60,7 @@ files, constraints, how to verify, and what to report. Pass session_id back to
 continue the same session (it keeps its history and kernel state). `delegate_parallel`
 runs independent tasks at once. Use `transcript` to check the evidence behind a report.
 A failed delegation is an error result whose error.hint says what to fix before retrying.
+Status "blocked" means the agent finished but says the goal wasn't met; `blocker` says why.
 Parallel delegations in one folder can edit the same files; give them separate
 folders or keep them read-only."""
 
@@ -211,17 +216,34 @@ def _hint(
     return "See the transcript for details."
 
 
+_VERDICT = re.compile(r"^[*_`\s]*OUTCOME\s*:[*_`\s]*(done|blocked)\b[*_`\s:.\-—]*(.*?)[*_`\s]*$",
+                      re.IGNORECASE)
+
+
+def _verdict(final: str) -> tuple[str, str | None, str | None]:
+    """Split the agent's closing `OUTCOME:` line off its report: (report, verdict, reason)."""
+    lines = final.rstrip().splitlines()
+    if lines and (m := _VERDICT.match(lines[-1])):
+        return "\n".join(lines[:-1]), m[1].lower(), m[2].strip() or None
+    return final, None, None
+
+
 def _outcome(final: str, sid: str, stop: str, stats: dict[str, Any]) -> dict[str, Any]:
     """The structured result of one delegation."""
+    final, verdict, reason = _verdict(final)
+    blocker = None
     if stop in ("end_turn", "stop_sequence"):
         status = "completed"
+        if verdict == "blocked":
+            status, blocker = "blocked", reason or "the agent reported it could not finish"
     elif stop == "error":
         status = "failed"
     else:
         status = "stopped"
     return {
-        "status": status,  # completed | stopped (e.g. step limit) | failed
+        "status": status,  # completed | blocked (goal not met) | stopped (e.g. step limit) | failed
         "stop_reason": stop,
+        "blocker": blocker,
         "session_id": sid,
         "report": final.strip(),
         "error": stats["error"] if status == "failed" else None,
@@ -239,6 +261,7 @@ def _report(out: dict[str, Any]) -> str:
     """The outcome as text, for clients that read only the content."""
     status = {
         "completed": "completed",
+        "blocked": f"blocked: {out['blocker']}",
         "stopped": f"stopped: {out['stop_reason']}",
         "failed": "failed",
     }[out["status"]]
@@ -341,7 +364,10 @@ def create_agent_server(
     tick = 0
 
     async def evict() -> None:
-        idle = [s for s in runtime.live.values() if s.task is None or s.task.done()]
+        # Only sessions a delegation has used: one that's still being opened isn't in
+        # `used` yet, and closing it would leave that delegation without tools.
+        idle = [s for s in runtime.live.values()
+                if s.id in used and (s.task is None or s.task.done())]
         idle.sort(key=lambda s: used.get(s.id, 0))
         for live in idle[: max(0, len(runtime.live) - MAX_LIVE)]:
             used.pop(live.id, None)
@@ -493,7 +519,8 @@ def create_agent_server(
         """Run a ToolLoom agent on `task` and return its final report.
 
         The result is the report as text plus a structured outcome: status (completed,
-        stopped, failed), stop_reason, session_id, report, files_changed, commands (each
+        blocked, stopped, failed), stop_reason, blocker (why the goal wasn't met, when
+        blocked), session_id, report, files_changed, commands (each
         python run with its call_id and ok flag), work counts, and on failure error
         {stage, provider, model, code, http_status, retryable, message, hint}. A failed
         delegation is an error result; follow error.hint before retrying.
@@ -547,8 +574,9 @@ def create_agent_server(
                 if not isinstance(res, Exception):
                     raise res
                 res = {
-                    "status": "failed", "stop_reason": "error", "session_id": None,
-                    "report": "", "files_changed": [], "commands": [], "work": None,
+                    "status": "failed", "stop_reason": "error", "blocker": None,
+                    "session_id": None, "report": "", "files_changed": [],
+                    "files_deleted": [], "commands": [], "work": None,
                     "error": _error("start", "invalid_request", str(res),
                                     "Fix the request and retry."),
                 }
@@ -566,7 +594,8 @@ def create_agent_server(
         brackets) to get its recorded output, including the file path for spilled output."""
         live = runtime.live.get(session_id)
         try:
-            session = live.session if live else runtime.store.load(session_id)
+            # Read only: the session may be running in another ToolLoom process.
+            session = live.session if live else runtime.store.load(session_id, repair=False)
         except (FileNotFoundError, KeyError) as exc:
             raise ValueError(f"unknown session_id {session_id!r}") from exc
         return _transcript(session.messages, tail, call_id)

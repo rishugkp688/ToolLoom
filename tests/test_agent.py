@@ -90,6 +90,24 @@ async def test_cancel_mid_tool_leaves_valid_transcript(make_runtime, workspace):
     await rt.aclose()
 
 
+async def test_crash_after_recording_tool_calls_still_records_their_results(make_runtime, workspace):
+    rt = make_runtime([call("python", "c1", code="1"), "unused"])
+    live = await rt.open(workspace=workspace)
+
+    def broken(*_args):
+        raise RuntimeError("calibration bug")
+
+    live.agent.context.calibrate = broken
+    with pytest.raises(RuntimeError, match="calibration bug"):
+        await collect(live.run("go"))
+    last = live.session.messages[-1]
+    assert last.role == "tool" and last.tool_call_id == "c1" and last.is_error
+    assert last.content == "[not run: internal error (RuntimeError)]"
+    on_disk = live.session.path.read_text()
+    assert '"tool_call_id": "c1"' in on_disk  # recorded in the transcript, not only in memory
+    await rt.aclose()
+
+
 async def test_steering_injects_user_message_between_steps(make_runtime, workspace):
     rt = make_runtime([call("python", "c1", code="1"), "after steer"])
     live = await rt.open(workspace=workspace)

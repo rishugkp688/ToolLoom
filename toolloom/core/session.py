@@ -97,7 +97,9 @@ class SessionStore:
         session.update_meta()
         return session
 
-    def load(self, sid: str) -> Session:
+    def load(self, sid: str, *, repair: bool = True) -> Session:
+        """Load a session to continue it. ``repair=False`` only reads it: the session
+        may still be running in another process, so nothing is written."""
         if Path(sid).name != sid:
             raise KeyError(sid)
         path = self.root / f"{sid}.jsonl"
@@ -124,6 +126,8 @@ class SessionStore:
                     session.pruned |= set(entry["indices"])
         # A crash may omit the last newline, even after a complete JSON object.
         # Keep the original bytes and give the next record its own line.
+        if not repair:
+            return session
         if last_line and not last_line.endswith(b"\n"):
             with path.open("ab") as fh:
                 fh.write(b"\n")

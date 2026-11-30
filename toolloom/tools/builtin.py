@@ -7,6 +7,7 @@ client:  ``toolloom mcp-server -C /path/to/project``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -81,6 +82,9 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
                 await kernel.close()
 
     server = FastMCP("workspace", instructions=INSTRUCTIONS, lifespan=lifespan)
+    # Held from a cell's start until its images are read: an MCP client can send calls
+    # in parallel, and kernel.images belongs to whichever cell ran last.
+    cell_lock = asyncio.Lock()
 
     @server.tool(structured_output=False)
     def read(path: str, offset: int = 1, limit: int = 2000) -> Any:
@@ -181,12 +185,14 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
         Variables, imports and functions persist across calls. Use sh("...") for
         shell commands and mcp.<server>.<tool>(...) for MCP tools.
         """
-        output, failed = await kernel.execute(code, timeout=timeout)
+        async with cell_lock:
+            output, failed = await kernel.execute(code, timeout=timeout)
+            images = list(kernel.images)
         if failed:
             raise RuntimeError(output.strip() or "execution failed")
         text = output if output.strip() else "(no output)"
-        if kernel.images:
-            return [text, *(_mcp_image(i["media_type"], i["data"]) for i in kernel.images)]
+        if images:
+            return [text, *(_mcp_image(i["media_type"], i["data"]) for i in images)]
         return text
 
     server.kernel = kernel  # type: ignore[attr-defined]

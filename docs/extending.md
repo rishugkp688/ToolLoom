@@ -144,25 +144,30 @@ report comes back to the caller. It has three tools:
 - `transcript(session_id, tail?, call_id?)` shows what a session did, with short
   previews of tool results. Pass `call_id` for the recorded text of its latest
   matching result. For large results this includes the path to the full output in
-  the subagent's workspace.
+  the subagent's workspace. It only reads the session file, so it's safe on a session
+  another ToolLoom process is still running.
 
 **The outcome.** Every delegation returns the report as text and the same outcome as
 structured content, so a caller never has to parse prose. In Code Mode it's a dict.
 
 ```json
-{"status": "completed", "stop_reason": "end_turn", "session_id": "20261130-123235-b8873f",
- "report": "Created calc.py … output was 5.", "error": null,
+{"status": "completed", "stop_reason": "end_turn", "blocker": null,
+ "session_id": "20261130-123235-b8873f", "report": "Created calc.py … output was 5.", "error": null,
  "files_changed": ["calc.py"], "files_deleted": [],
  "commands": [{"call_id": "call_9c9d…", "summary": "print(sh(\"python -c '…'\").out)", "ok": true}],
  "work": {"steps": 2, "tool_calls": 2, "tool_errors": 0, "input_tokens": 5450, "output_tokens": 260}}
 ```
 
-- `status` is `completed`, `stopped` (the step limit, or another `stop_reason` such as
-  `refusal`) or `failed`.
+- `status` is `completed`, `blocked`, `stopped` (the step limit, or another
+  `stop_reason` such as `refusal`) or `failed`. The subagent ends its report with
+  `OUTCOME: done` or `OUTCOME: blocked: <reason>`. ToolLoom strips that line from
+  `report`, and on `blocked` puts the reason in `blocker`: the run finished, but the
+  agent says the goal wasn't met (say contradictory tests, or a decision only you can
+  make). A report with no such line counts as `completed`.
 - `files_changed` and `files_deleted` compare the workspace before and after the run,
   so files changed from `python`, `sh()` or a script count, not only `write`/`edit`.
   Paths are relative to the workspace. The scan skips `.git`, `.toolloom`,
-  `node_modules`, virtualenvs and caches, and stops comparing in a folder with more than
+  `node_modules`, virtualenvs and caches, and stops comparing in a workspace with more than
   20,000 files (then only `write`/`edit` calls are listed). Parallel delegations
   sharing a folder see each other's changes.
 - `commands` lists the last 20 Python runs.
@@ -194,7 +199,8 @@ and stays with the session for later turns; `low` keeps simple delegations cheap
 fast. `toolloom agent-server -e <level>` sets the server's default.
 
 Subagents get an extra system prompt: work autonomously, finish with a short report
-containing evidence, and state plainly what wasn't done or verified.
+containing evidence, state plainly what wasn't done or verified, and end with the
+`OUTCOME:` line described above.
 
 **Claude Code** (the workspace is the folder Claude Code starts the server in):
 

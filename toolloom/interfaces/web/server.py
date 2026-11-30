@@ -232,7 +232,13 @@ def create_app(
         target = fs_errors(lambda: files.inside(live.workspace, path))
         if not target.is_file():
             raise HTTPException(404, "not found")
-        return FileResponse(target)
+        # Workspace files can come from anywhere (a cloned repo). Opened directly, an
+        # .svg or .html would otherwise run script on this origin and drive the API.
+        return FileResponse(target, headers={
+            "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; "
+                                       "style-src 'unsafe-inline'",
+            "X-Content-Type-Options": "nosniff",
+        })
 
     @app.get("/api/sessions/{sid}/search")
     async def search(sid: str, q: str = ""):
