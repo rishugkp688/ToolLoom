@@ -40,6 +40,10 @@ CONTINUE_PROMPT = (
     "[Your previous reply hit the output token limit and was cut off. Continue exactly "
     "where you stopped, without repeating anything.]"
 )
+WRAP_UP_PROMPT = (
+    "[Step limit reached: no more tool calls will run. Reply now, without tools, with a "
+    "progress report: what is done (with evidence), what remains, and how to continue.]"
+)
 
 
 @dataclass
@@ -250,7 +254,54 @@ class Agent:
                 return
 
         yield {"type": "notice", "text": f"Stopped after {self.config.max_steps} steps."}
+        async with aclosing(self._wrap_up()) as events:
+            async for event in events:
+                yield event
         yield {"type": "done", "stop_reason": "max_steps"}
+
+    async def _wrap_up(self) -> AsyncIterator[Event]:
+        """One last model call after the step limit, so the turn ends with a progress
+        report instead of a dangling tool call. Tools stay declared (providers reject a
+        history with tool calls but no tools); any call it makes is recorded, not run."""
+        if self.config.max_steps < 1:
+            return
+        self.session.append(Message(role="user", content=WRAP_UP_PROMPT))
+        try:
+            completion = None
+            stream = self.gateway.stream(
+                model=self.model,
+                system=self.system_prompt(),
+                messages=self.context.view(),
+                tools=self.hub.tool_specs(),
+                max_tokens=self.config.max_output_tokens,
+                effort=self.effort,
+            )
+            async with _closing(stream):
+                async for event in stream:
+                    if isinstance(event, TextDelta):
+                        yield {"type": "text_delta", "text": event.text}
+                    elif isinstance(event, Completion):
+                        completion = event
+        except ProviderError as exc:
+            yield {"type": "notice", "text": f"Could not write a progress report: {exc}"}
+            return
+        if completion is None:
+            return
+        message = completion.message
+        self.session.append(message)
+        for call in message.tool_calls:
+            self.session.append(
+                Message(
+                    role="tool", tool_call_id=call.id, name=call.name, is_error=True,
+                    content="[not run: the step limit was reached]",
+                )
+            )
+        yield {
+            "type": "assistant",
+            "message": message.to_dict(),
+            "context_tokens": completion.usage.context_tokens,
+            "context_window": await self.gateway.context_window(self.model),
+        }
 
     async def _call(self, call: ToolCall) -> Event:
         """Run one tool call, record its result in the session and return the event."""

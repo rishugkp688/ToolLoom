@@ -61,6 +61,14 @@ async def test_delegate_step_limit_and_depth(make_runtime, workspace):
     async with create_connected_server_and_client_session(server._mcp_server) as client:
         report = _text(await client.call_tool("delegate", {"task": "loop", "max_steps": 1}))
         assert "status: stopped: step limit" in report
+        rt.fake.queue(call("read", "r3", path="."), "Read the folder; nothing else left.")
+        out = (await client.call_tool("delegate", {"task": "go", "max_steps": 1})).structuredContent
+        # The step limit still ends with a progress report, and the wrap-up turn's own
+        # tool call is recorded but never run.
+        assert out["status"] == "stopped" and out["report"] == "Read the folder; nothing else left."
+        msgs = rt.live[out["session_id"]].session.messages
+        assert msgs[-2].content.startswith("[Step limit reached")
+        assert msgs[-1].role == "assistant"
     assert rt.config.agent.max_steps == 200  # the per-call cap doesn't leak
 
     deep = create_agent_server(make_runtime(), workspace, depth=2, max_depth=2)
@@ -216,6 +224,8 @@ def test_provider_error_codes():
     assert ProviderError("x", status=429).code == "rate_limit"
     assert ProviderError("prompt is too long", status=400).code == "context_overflow"
     assert ProviderError("x", status=404).code == "not_found"
+    unsupported = 'HTTP 400: {"message":"Model \\"m\\" is not supported","code":"unsupported_model"}'
+    assert ProviderError(unsupported, status=400).code == "not_found"
     assert ProviderError("x", status=502).code == "server"
     assert ProviderError("x", status=422).code == "bad_request"
     assert ProviderError("x").code == "provider"
@@ -275,4 +285,39 @@ async def test_files_changed_from_python_are_reported(make_runtime, workspace):
         out = (await client.call_tool("delegate", {"task": "x"})).structuredContent
         assert out["files_changed"] == ["made.txt", "shell.txt"]  # not node_modules/
         assert out["files_deleted"] == ["old.txt"]
+    await rt.aclose()
+
+
+async def test_parallel_delegations_keep_their_file_changes_apart(make_runtime, workspace):
+    (workspace / "a").mkdir()
+
+    def reply(messages, tools):
+        task = next(m.content for m in messages if m.role == "user")
+        done = any(m.role == "tool" for m in messages)
+        if task == "write":
+            return "wrote" if done else call("python", "p1", code="open('x.txt','w').write('x')")
+        return "looked" if done else call("python", "p2", code="import time; time.sleep(1)")
+
+    rt = make_runtime([reply] * 4)
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool(
+            "delegate_parallel", {"tasks": ["write", "look"], "workspace_dirs": ["a", "."]}
+        )
+        writer, reader = result.structuredContent["result"]
+        assert writer["files_changed"] == ["x.txt"]
+        assert reader["report"] == "looked" and reader["files_changed"] == []
+    await rt.aclose()
+
+
+async def test_transcript_is_plain_text_and_instructions_name_the_defaults(make_runtime, workspace):
+    rt = make_runtime(["hi"])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        init = await client.initialize()
+        assert f"workspace {workspace.resolve()}" in init.instructions
+        assert f"model {rt.gateway.default_model}" in init.instructions
+        sid = (await client.call_tool("delegate", {"task": "x"})).structuredContent["session_id"]
+        log = await client.call_tool("transcript", {"session_id": sid})
+        assert log.structuredContent is None and _text(log).startswith("user: x")
     await rt.aclose()

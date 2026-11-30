@@ -251,7 +251,7 @@ class ProviderError(Exception):
             return "auth"
         if status == 429:
             return "rate_limit"
-        if status == 404:
+        if status == 404 or (status == 400 and _unknown_model(str(self))):
             return "not_found"
         if status is not None and status >= 500:
             return "server"
@@ -277,3 +277,12 @@ class ProviderError(Exception):
                 "too many tokens",
             )
         )
+
+
+def _unknown_model(text: str) -> bool:
+    """A 400 that means "no such model" (some providers don't answer 404)."""
+    text = text.lower()
+    return "unsupported_model" in text or "model_not_found" in text or (
+        "model" in text
+        and any(m in text for m in ("not supported", "not found", "does not exist"))
+    )

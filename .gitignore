@@ -29,3 +29,6 @@ dist/
 *.swp
 .directory
 .commandcode/
+
+# Subagent stress-test sandbox
+sandbox/

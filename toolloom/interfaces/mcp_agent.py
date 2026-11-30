@@ -121,6 +121,19 @@ def _diff(before: dict[str, int] | None, after: dict[str, int] | None) -> tuple[
     return changed, set(before) - set(after)
 
 
+@dataclasses.dataclass(eq=False)
+class _Run:
+    """One delegation in progress: the files it changed, and the delegations that ran
+    at the same time (a folder diff alone can't tell their changes apart)."""
+
+    claims: set[str] = dataclasses.field(default_factory=set)
+    peers: list[_Run] = dataclasses.field(default_factory=list)
+
+
+def _absolute(path: str, workspace: Path) -> str:
+    return os.path.normpath(workspace / Path(path).expanduser())
+
+
 def _shown_path(path: str, workspace: Path) -> str:
     """A written file as the caller can use it: relative when it's in the workspace."""
     target = Path(path).expanduser()
@@ -156,7 +169,9 @@ def _error(
     }
 
 
-def _hint(error: dict[str, Any], provider: str, model: str, spec: dict[str, Any]) -> str:
+def _hint(
+    error: dict[str, Any], provider: str, model: str, spec: dict[str, Any], default: str = ""
+) -> str:
     """A concrete next step for a failed delegation (what to fix, and whether to retry)."""
     code = error.get("code")
     if code == "auth":
@@ -179,7 +194,11 @@ def _hint(error: dict[str, Any], provider: str, model: str, spec: dict[str, Any]
     if code == "rate_limit":
         return f"{provider} is rate limiting; wait and retry, or pass a model_id elsewhere."
     if code == "not_found":
-        return f"{provider} does not serve model {model!r}; pass a valid model_id."
+        return (
+            f"{provider} does not serve model {model!r}. Pass a model_id it serves, as "
+            "\"model\" (default provider) or \"provider:model\", or omit model_id to "
+            f"use the server's default ({default})."
+        )
     if code == "context_overflow":
         return "The context is full; retry without session_id with a narrower task."
     if code in ("server", "connection"):
@@ -310,7 +329,14 @@ def create_agent_server(
     workspace = Path(workspace).resolve()
     extra = runtime.config.system_prompt_extra
     runtime.config.system_prompt_extra = (extra + "\n\n" if extra else "") + SUBAGENT_PROMPT
-    server = FastMCP("toolloom", instructions=INSTRUCTIONS)
+    default_model = model or runtime.gateway.default_model
+    server = FastMCP(
+        "toolloom",
+        instructions=INSTRUCTIONS
+        + f"\nDefaults: model {default_model}; workspace {workspace} (relative "
+        "workspace_dir values resolve against it).",
+    )
+    active: list[_Run] = []  # delegations in progress, to keep their file changes apart
     used: dict[str, int] = {}  # session id -> last-use tick, to evict idle sessions
     tick = 0
 
@@ -370,6 +396,11 @@ def create_agent_server(
             "error": None,
         }
         live.task = asyncio.current_task()
+        me = _Run()
+        for other in active:
+            other.peers.append(me)
+            me.peers.append(other)
+        active.append(me)
         before: dict[str, int] | None = None
         try:
             before = await asyncio.to_thread(_snapshot, live.workspace)
@@ -411,6 +442,7 @@ def create_agent_server(
                             stats["tool_errors"] += 1
                         elif path is not None:
                             stats["files"].add(_shown_path(path, live.workspace))
+                            me.claims.add(_absolute(path, live.workspace))
                     elif kind == "error":
                         provider, model_name = runtime.gateway.resolve(live.agent.model)
                         spec = runtime.config.providers.get(provider.name, {})
@@ -420,7 +452,7 @@ def create_agent_server(
                             http_status=ev.get("http_status"),
                             retryable=bool(ev.get("retryable")),
                         )
-                        err["hint"] = _hint(err, provider.name, model_name, spec)
+                        err["hint"] = _hint(err, provider.name, model_name, spec, default_model)
                         stats["error"] = err
                     elif kind == "done":
                         stop = ev["stop_reason"]
@@ -435,9 +467,15 @@ def create_agent_server(
             live.agent.config = base
             live.task = None
             used[live.id] = tick
+            active.remove(me)
             await evict()
-        # Files changed by any means (python, sh(), a script), not only write/edit.
+        # Files changed by any means (python, sh(), a script), not only write/edit,
+        # minus what delegations running at the same time claimed as theirs.
         changed, deleted = _diff(before, await asyncio.to_thread(_snapshot, live.workspace))
+        theirs = set().union(*(p.claims for p in me.peers)) - me.claims
+        changed = {p for p in changed if _absolute(p, live.workspace) not in theirs}
+        deleted = {p for p in deleted if _absolute(p, live.workspace) not in theirs}
+        me.claims |= {_absolute(p, live.workspace) for p in changed | deleted}
         stats["files"] = (stats["files"] | changed) - deleted
         stats["deleted"] = deleted
         return _outcome(final, live.id, stop, stats)
@@ -521,7 +559,7 @@ def create_agent_server(
             texts.append(types.TextContent(type="text", text=text))
         return types.CallToolResult(content=texts, structuredContent={"result": outcomes})
 
-    @server.tool()
+    @server.tool(structured_output=False)
     async def transcript(session_id: str, tail: int = 30, call_id: str | None = None) -> str:
         """Show what a delegated session did: its messages and tool calls with short
         result previews (the last `tail` entries; 0 for all). Pass `call_id` (shown in
