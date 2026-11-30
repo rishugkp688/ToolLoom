@@ -404,6 +404,11 @@ def create_agent_server(
                 raise ValueError(f"unknown session_id {session_id!r}") from exc
         if live.task is not None and not live.task.done():
             raise ValueError(f"session {session_id} is already running a task")
+        if live.external:
+            raise ValueError(
+                f"session {session_id} is running in another ToolLoom process (e.g. the web "
+                "UI); wait for it to finish or start a new session"
+            )
         if model_id:
             live.set_model(model_id)
         if set_effort:

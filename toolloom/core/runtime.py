@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from dataclasses import fields
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from .prompt import (
     skill_dirs,
     toolbox_dirs,
 )
-from .session import Session, SessionStore
+from .session import Session, SessionBusy, SessionStore
 
 log = logging.getLogger("toolloom")
 
@@ -112,8 +113,47 @@ class AgentSession:
         self.session.update_meta(effort=effort)
         return effort
 
-    def run(self, text: str, images=None):
-        return self.agent.run(text, images)
+    @property
+    def running(self) -> bool:
+        """Running a turn in this process."""
+        return self.task is not None and not self.task.done()
+
+    @property
+    def external(self) -> bool:
+        """Running a turn in another process (e.g. a subagent server started by Codex);
+        this copy is then read-only."""
+        return not self.running and self.runtime.store.busy(self.id)
+
+    def refresh(self) -> None:
+        """Catch up with turns another process appended since this copy was read."""
+        if not self.running and self.session.stale():
+            self.runtime.store.reload(self.session)
+
+    async def run(self, text: str, images=None):
+        """Run one turn, holding the session's lock so no other process writes it."""
+        lock = self.runtime.store.claim(self.id)
+        if lock is None:
+            raise SessionBusy(self.id)
+        try:
+            if self.session.stale():
+                self.runtime.store.reload(self.session)
+            async with aclosing(self.agent.run(text, images)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            lock.release()
+
+    async def compact(self, focus: str | None = None):
+        """Compact the context now, holding the session's lock like a turn does."""
+        lock = self.runtime.store.claim(self.id)
+        if lock is None:
+            raise SessionBusy(self.id)
+        try:
+            if self.session.stale():
+                self.runtime.store.reload(self.session)
+            return await self.agent.compact(focus)
+        finally:
+            lock.release()
 
     def info(self) -> dict[str, Any]:
         return {
@@ -121,7 +161,8 @@ class AgentSession:
             "model": self.agent.model,
             "effort": self.agent.effort,  # what the user chose
             **self.effort_info(),
-            "running": self.task is not None and not self.task.done(),
+            "running": self.running or self.external,
+            "external": self.external,
             "servers": self.hub.summary(),
             "skills": [
                 {"name": s.name, "description": s.description, "path": str(s.path)}
@@ -215,13 +256,18 @@ class Runtime:
             live = self.live.get(session_id)
             if live is None:
                 if session is None:
-                    session = self.store.load(session_id)
-                    if override_effort:
+                    # Running in another process: read it, but don't "repair" the
+                    # tool call it is in the middle of.
+                    busy = self.store.busy(session_id)
+                    session = self.store.load(session_id, repair=not busy)
+                    if override_effort and not busy:
                         session.update_meta(effort=effort)
                 live = await self._open_session(session, model, approve)
                 self.live[session_id] = live
-            elif override_effort:
-                live.set_effort(effort)
+            else:
+                live.refresh()
+                if override_effort:
+                    live.set_effort(effort)
             return live
 
     async def _open_session(

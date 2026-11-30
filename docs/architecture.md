@@ -195,6 +195,15 @@ Nothing is ever rewritten. Compaction and pruning are recorded as entries that
 change what the model sees, while the full history stays in the file. A sidecar
 `<id>.meta.json` holds the title, workspace, model and timestamps for fast listing.
 
+Several processes can share the store. For example, the web UI can show a session that
+a subagent server started by Codex is running. The process running a turn holds an
+exclusive lock on `<id>.lock`, and the OS releases it if that process dies (`flock`, so
+POSIX only: on Windows there is no cross-process lock). Any other
+process opens the session read-only: it skips the crash repair (which would close
+the running tool call with a fake result), it refuses to run or steer the session, and
+it reloads its copy once the file has grown. The web UI polls such a session
+until the run ends.
+
 ## Context management
 
 `core/context.py` keeps long sessions inside the model's window in three layers,
@@ -311,7 +320,11 @@ a background task that records events in a per-session buffer, and
 `GET /api/sessions/{id}/stream?after=N` replays and follows that buffer as SSE. That
 is why a run keeps going when you close the tab, and why reconnecting picks up where
 you left off. Posting a message while a run is active steers it instead of starting
-a new one. The frontend in `static/` is plain ES modules with no build step.
+a new one. A session that another process is running, such as a subagent server
+started by Codex, has no buffer here. The UI shows it as running, re-reads it every
+two seconds until the run ends, and gets a 409 if it tries to send, steer or change
+it (see [Runtime and sessions](#runtime-and-sessions)). The frontend in `static/` is plain ES modules with no
+build step.
 
 ## Tests
 

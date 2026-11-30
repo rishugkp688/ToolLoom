@@ -202,7 +202,7 @@ result.
 
 | Path | Contents |
 | --- | --- |
-| `~/.toolloom/sessions/` | Transcripts (`<id>.jsonl`) and their metadata (`<id>.meta.json`) |
+| `~/.toolloom/sessions/` | Transcripts (`<id>.jsonl`), their metadata (`<id>.meta.json`) and the lock held by the process running a turn (`<id>.lock`) |
 | `~/.toolloom/skills/` | Global skills |
 | `~/.toolloom/tools/` | Global toolbox modules, importable in every kernel |
 | `~/.toolloom/config.json` | Global configuration |

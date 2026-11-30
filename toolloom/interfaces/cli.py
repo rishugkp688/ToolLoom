@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..config import Config
 from ..core.runtime import AgentSession, Runtime
+from ..core.session import SessionBusy
 from ..llm.types import Image, ToolCall
 from .render import describe_call, preview
 
@@ -87,41 +88,46 @@ class CLI:
         assert self.live
         final, in_text, in_reason = "", False, False
         self.failed = False
-        async with aclosing(self.live.run(text, images)) as events:
-            async for ev in events:
-                kind = ev["type"]
-                if kind == "text_delta":
-                    if in_reason:
-                        print()
-                        in_reason = False
-                    print(ev["text"], end="", flush=True)
-                    in_text = True
-                elif kind == "reasoning_delta":
-                    print(_c(DIM, ev["text"]), end="", flush=True)
-                    in_reason = True
-                elif kind == "assistant":
-                    if in_text or in_reason:
-                        print()
-                    in_text = in_reason = False
-                    final = ev["message"].get("content", "")
-                elif kind == "tool_start":
-                    print(_c(CYAN, f"● {ev['name']} ") + describe_call(ev["name"], ev["arguments"]))
-                elif kind == "tool_result":
-                    color = RED if ev["is_error"] else DIM
-                    body = preview(ev["content"], 8 if ev["is_error"] else 4)
-                    if ev.get("images"):
-                        body += f"\n[{len(ev['images'])} image(s) shown to the model]"
-                    print(_c(color, "\n".join("  │ " + line for line in body.splitlines())))
-                elif kind == "compaction":
-                    print(_c(YELLOW, "↻ context compacted"))
-                elif kind == "notice":
-                    print(_c(YELLOW, f"· {ev['text']}"))
-                elif kind == "error":
-                    print(_c(RED, f"✗ {ev['message']}"))
-                elif kind == "done":
-                    self.failed = ev["stop_reason"] not in ("end_turn", "stop_sequence")
-                    if self.failed:
-                        print(_c(DIM, f"[stopped: {ev['stop_reason']}]"))
+        try:
+            async with aclosing(self.live.run(text, images)) as events:
+                async for ev in events:
+                    kind = ev["type"]
+                    if kind == "text_delta":
+                        if in_reason:
+                            print()
+                            in_reason = False
+                        print(ev["text"], end="", flush=True)
+                        in_text = True
+                    elif kind == "reasoning_delta":
+                        print(_c(DIM, ev["text"]), end="", flush=True)
+                        in_reason = True
+                    elif kind == "assistant":
+                        if in_text or in_reason:
+                            print()
+                        in_text = in_reason = False
+                        final = ev["message"].get("content", "")
+                    elif kind == "tool_start":
+                        call = describe_call(ev["name"], ev["arguments"])
+                        print(_c(CYAN, f"● {ev['name']} ") + call)
+                    elif kind == "tool_result":
+                        color = RED if ev["is_error"] else DIM
+                        body = preview(ev["content"], 8 if ev["is_error"] else 4)
+                        if ev.get("images"):
+                            body += f"\n[{len(ev['images'])} image(s) shown to the model]"
+                        print(_c(color, "\n".join("  │ " + line for line in body.splitlines())))
+                    elif kind == "compaction":
+                        print(_c(YELLOW, "↻ context compacted"))
+                    elif kind == "notice":
+                        print(_c(YELLOW, f"· {ev['text']}"))
+                    elif kind == "error":
+                        print(_c(RED, f"✗ {ev['message']}"))
+                    elif kind == "done":
+                        self.failed = ev["stop_reason"] not in ("end_turn", "stop_sequence")
+                        if self.failed:
+                            print(_c(DIM, f"[stopped: {ev['stop_reason']}]"))
+        except SessionBusy as exc:  # another process (web UI, subagent server) runs it
+            print(_c(RED, f"✗ {exc}"))
+            self.failed = True
         return final
 
     async def command(self, line: str) -> bool:
@@ -176,8 +182,12 @@ class CLI:
                 window = f"  {m.context_window:,} ctx" if m.context_window else ""
                 print(f"  {m.id}" + _c(DIM, window))
         elif cmd == "compact":
-            event = await live.agent.compact(arg or None)
-            print(_c(YELLOW, "compacted") if event else "nothing to compact")
+            try:
+                event = await live.compact(arg or None)
+            except SessionBusy as exc:
+                print(_c(RED, f"✗ {exc}"))
+            else:
+                print(_c(YELLOW, "compacted") if event else "nothing to compact")
         elif cmd == "tools":
             for s in live.hub.summary():
                 state = _c(RED, f"error: {s['error']}") if s["error"] else _c(DIM, s["mode"])

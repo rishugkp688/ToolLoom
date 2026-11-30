@@ -96,11 +96,13 @@ asyncio.run(main())
 ```
 
 Useful methods on the `AgentSession` that `open()` returns: `run(text, images=None)`,
-`agent.steer(text, images=None)`, `agent.compact(focus)`, `set_model(model)`,
+`agent.steer(text, images=None)`, `compact(focus=None)`, `set_model(model)`,
 `set_effort(level)` (`None` or `"default"` for the provider's default),
 `effort_info()` (the levels the model accepts and the one actually sent), `info()`
 and `kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls and
-`effort=` to pick a level. Resume a session with `runtime.open(session_id)`.
+`effort=` to pick a level. Resume a session with `runtime.open(session_id)`. A session
+another process is running opens read-only: `info()["external"]` is true, and `run()` and
+`compact()` raise `toolloom.core.session.SessionBusy` until that turn ends.
 
 Images are `toolloom.llm.types.Image` objects; `Image.from_file(path)` loads one for
 `run()`. Events carry images as `{"media_type", "data"}` dicts with base64 data.
@@ -189,8 +191,9 @@ Mode it raises `ToolError` with the text report. Its `error` always has the same
   `server`, `connection`, `bad_request` or `provider`.
 - `retryable` says whether the same call can succeed later, and `hint` says what to fix
   first. A 401 or 403 is never retryable: fix the key, then restart the server.
-- `delegate` itself rejects a bad request (unknown `session_id`, missing
-  `workspace_dir`, bad `effort`, depth limit) before any work starts.
+- `delegate` itself rejects a bad request (unknown `session_id`, a session another
+  ToolLoom process such as the web UI is running, missing `workspace_dir`, bad
+  `effort`, depth limit) before any work starts.
 - `delegate_parallel` fails as a whole only for a bad request; otherwise check each
   task's `status`.
 
@@ -227,6 +230,9 @@ command = "uv"
 args = ["run", "--project", "/path/to/ToolLoom", "toolloom", "agent-server"]
 tool_timeout_sec = 1800
 ```
+
+Keep `tool_timeout_sec`. Codex's default is 60 seconds, so without it any delegation
+that runs longer times out on the Codex side.
 
 **ToolLoom itself.** Add the same server to `mcpServers` and the agent gets
 subagents through Code Mode, as `mcp.toolloom.delegate(...)`:

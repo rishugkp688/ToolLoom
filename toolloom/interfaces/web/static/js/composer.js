@@ -42,17 +42,20 @@ export class Composer {
     this.input.style.height = Math.min(this.input.scrollHeight, Math.round(innerHeight * 0.4)) + "px";
   }
 
-  setRunning(on) { this.running = on; this.paint(); }
+  setRunning(on, external = false) { this.running = on; this.external = external; this.paint(); }
 
   paint() {
     const hasText = this.input.value.trim().length > 0 || this.attachments.some((a) => a.path);
-    const stop = this.running && !hasText;
+    const external = this.running && this.external;  // read-only: another process runs it
+    const stop = this.running && !external && !hasText;
     this.sendBtn.innerHTML = icon(stop ? "stop" : "arrowUp", 17);
     this.sendBtn.classList.toggle("is-stop", stop);
-    this.sendBtn.disabled = !stop && !hasText;
-    this.sendBtn.title = stop ? "Stop (Esc)" : this.running ? "Steer: delivered at the agent's next step" : "Send";
+    this.sendBtn.disabled = external || (!stop && !hasText);
+    this.sendBtn.title = external ? "Running in another ToolLoom process"
+      : stop ? "Stop (Esc)" : this.running ? "Steer: delivered at the agent's next step" : "Send";
     const key = prefs.get("sendKey", "enter") === "enter" ? "Enter" : `${modKey}+Enter`;
-    this.hint.textContent = this.running ? (hasText ? `${key} to steer` : "Esc to stop") : "";
+    this.hint.textContent = external ? "Running in another ToolLoom process · read-only until it finishes"
+      : this.running ? (hasText ? `${key} to steer` : "Esc to stop") : "";
   }
 
   primary() {
@@ -70,6 +73,7 @@ export class Composer {
       const cmd = this.commands().find((c) => c.name === name);
       if (cmd) { this.value = ""; this.closeSuggest(); cmd.run(rest.join(" ").trim()); return; }
     }
+    if (this.running && this.external) return toast("This session is running in another ToolLoom process; wait for it to finish", "warn");
     if (files.length) text += `${text ? "\n\n" : ""}[Attached files: ${files.join(", ")}]`;
     const images = files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f));
     this.value = "";

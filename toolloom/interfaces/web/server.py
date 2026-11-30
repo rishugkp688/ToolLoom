@@ -23,6 +23,7 @@ from ...config import Config
 from ...core import skills as skill_store
 from ...core.prompt import BASE as DEFAULT_PROMPT
 from ...core.runtime import AgentSession, Runtime
+from ...core.session import SessionBusy
 from ...llm.types import EFFORTS, Image
 from . import files
 
@@ -62,8 +63,17 @@ class WebApp:
             raise HTTPException(404, f"no session {sid}") from exc
 
     def running(self, sid: str) -> bool:
+        """Running here, or in another process (a subagent server started by Codex)."""
         live = self.runtime.live.get(sid)
-        return bool(live and live.task and not live.task.done())
+        return bool(live and live.running) or self.runtime.store.busy(sid)
+
+    async def writable(self, sid: str) -> AgentSession:
+        live = await self.live(sid)
+        if live.external:
+            raise HTTPException(
+                409, "this session is running in another ToolLoom process (e.g. a subagent "
+                "server); wait for it to finish")
+        return live
 
     async def start(self, live: AgentSession, text: str, images=None) -> None:
         state = RunState()
@@ -182,6 +192,7 @@ def create_app(
         info["messages"] = [m.to_dict() for m in live.session.messages]
         info["summary"] = live.session.compaction.summary if live.session.compaction else None
         info["running"] = web.running(sid)
+        info["external"] = live.external  # read-only here; the UI polls for progress
         info["context_window"] = window
         state = web.runs.get(sid)
         info["last_seq"] = len(state.events) if state else 0
@@ -200,7 +211,7 @@ def create_app(
         title = str((await body(request)).get("title") or "").strip()[:200]
         if not title:
             raise HTTPException(422, "title is required")
-        live = await web.live(sid)
+        live = await web.writable(sid)
         live.session.update_meta(title=title, title_source="user")
         return {"title": title}
 
@@ -461,7 +472,7 @@ def create_app(
         text = str(data.get("text") or "").strip()
         if not text:
             raise HTTPException(422, "text is required")
-        live = await web.live(sid)
+        live = await web.writable(sid)
         images = []
         for rel in data.get("images") or []:  # attached images, relative to the workspace
             try:
@@ -510,7 +521,7 @@ def create_app(
         model = str((await body(request)).get("model") or "").strip()
         if not model:
             raise HTTPException(422, "model is required")
-        live = await web.live(sid)
+        live = await web.writable(sid)
         live.set_model(model)
         await runtime.gateway.context_window(model)  # loads the model list for effort_info
         return {"model": model, **live.effort_info()}
@@ -518,7 +529,7 @@ def create_app(
     @app.post("/api/sessions/{sid}/effort")
     async def set_effort(sid: str, request: Request):
         effort = (await body(request)).get("effort")  # null or "default" for the provider's
-        live = await web.live(sid)
+        live = await web.writable(sid)
         try:
             return {"effort": live.set_effort(effort), **live.effort_info()}
         except ValueError as exc:
@@ -528,8 +539,11 @@ def create_app(
     async def compact(sid: str, request: Request):
         if web.running(sid):
             raise HTTPException(409, "session is running")
-        live = await web.live(sid)
-        event = await live.agent.compact((await body(request)).get("focus"))
+        live = await web.writable(sid)
+        try:
+            event = await live.compact((await body(request)).get("focus"))
+        except SessionBusy as exc:  # another process claimed it since the check above
+            raise HTTPException(409, str(exc)) from exc
         return {"compacted": event is not None, "summary": event and event["summary"]}
 
     @app.post("/api/sessions/{sid}/kernel/restart")

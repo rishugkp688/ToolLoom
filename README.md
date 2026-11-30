@@ -116,6 +116,8 @@ server defaults. The browser also remembers your recent workspace and model.
   diffs for edits, terminal output for commands and chips for Code Mode calls.
 - Send a message while the agent is working to **steer** it; the message is
   delivered before its next step. Runs keep going if you close the tab.
+- Sessions that a subagent server is running (for Codex or Claude Code) show up live
+  too, read-only until they finish.
 - An inspector with the session's changes and the git working tree, a file explorer,
   context-window usage, and the connected MCP servers, skills and toolbox.
 - `Ctrl/⌘ K` command palette, `/` commands, `@file` mentions, drag-and-drop

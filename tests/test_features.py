@@ -218,6 +218,28 @@ async def test_cli_one_shot_reports_failure(make_runtime, workspace, capsys):
     await rt.aclose()
 
 
+async def test_cli_turn_on_a_session_running_elsewhere_fails_cleanly(make_runtime, workspace,
+                                                                    capsys):
+    from toolloom.interfaces.cli import CLI
+
+    rt = make_runtime(["ok"])
+    cli = CLI(rt, workspace=workspace, model=None, confirm=False)
+    await cli.open()
+    lock = rt.store.claim(cli.live.id)  # stands in for another process running a turn
+    assert lock is not None
+    await cli.turn("hi")
+    assert cli.failed and "another ToolLoom process" in capsys.readouterr().out
+    size = cli.live.session.path.stat().st_size
+    assert await cli.command("/compact")  # must not write a transcript it doesn't own
+    assert "another ToolLoom process" in capsys.readouterr().out
+    assert cli.live.session.path.stat().st_size == size
+    lock.release()
+    assert (await cli.turn("hi")) == "ok" and not cli.failed
+    await cli.command("/compact")
+    assert "another ToolLoom process" not in capsys.readouterr().out
+    await rt.aclose()
+
+
 def test_git_branch_keeps_slashes(tmp_path):
     from toolloom.interfaces.web.files import git_branch
 

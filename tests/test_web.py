@@ -187,3 +187,88 @@ def test_web_raw_files_cannot_script_the_ui_origin(make_runtime, workspace):
         assert r.status_code == 200
         assert r.headers["content-security-policy"].startswith("sandbox")
         assert r.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_session_running_in_another_process_is_read_not_repaired(make_runtime, workspace,
+                                                                       tmp_path):
+    """A subagent server (started by Codex) runs a session; the web UI opens it mid tool
+    call. The web must not write a fake "interrupted" result into it, and a reload after
+    the run must show the whole transcript, not the copy it first read."""
+    import asyncio
+
+    from toolloom.config import Config
+
+    server = make_runtime(
+        [call("python", "c1", code="import time; time.sleep(1.5); print('slow done')"),
+         "finished"],
+        config=Config(home=tmp_path / "home"),
+    )
+    web = make_runtime([], config=Config(home=tmp_path / "home"))
+    live = await server.open(workspace=workspace)
+    task = asyncio.create_task(_drain(live.run("go")))
+    while not any(m.role == "assistant" for m in live.session.messages):
+        await asyncio.sleep(0.05)
+
+    view = await web.open(live.id)
+    assert [m.role for m in view.session.messages] == ["user", "assistant"]
+    assert view.external and view.info()["running"]
+    try:
+        await _drain(view.run("hijack"))
+        raise AssertionError("ran a session another process is running")
+    except RuntimeError as exc:
+        assert "another ToolLoom process" in str(exc)
+
+    await task
+    view = await web.open(live.id)  # the UI's reload
+    assert not view.external
+    assert [m.role for m in view.session.messages] == ["user", "assistant", "tool", "assistant"]
+    assert view.session.messages[2].content == "slow done\n"
+    rows = [json.loads(line)["message"] for line in live.session.path.read_text().splitlines()]
+    assert [r["role"] for r in rows] == ["user", "assistant", "tool", "assistant"]
+
+    # The server's warm copy catches up with a turn the web ran in the meantime.
+    web.fake.replies.append("from the web")
+    await _drain(view.run("more"))
+    server.fake.replies.append("back in the server")
+    await _drain(live.run("again"))
+    assert [m.content for m in live.session.messages if m.role == "assistant"][-3:] == [
+        "finished", "from the web", "back in the server"]
+    await server.aclose()
+    await web.aclose()
+
+
+async def _drain(agen):
+    return [event async for event in agen]
+
+
+def test_web_refuses_to_drive_a_session_running_elsewhere(make_runtime, workspace):
+    from toolloom.core.session import SessionStore
+
+    rt = make_runtime(["hi"])
+    with TestClient(create_app(runtime=rt)) as client:
+        sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
+        client.post(f"/api/sessions/{sid}/messages", json={"text": "hello"})
+        events_from(client, sid)
+        other = SessionStore(rt.config.sessions_dir).claim(sid)  # "another process"
+        try:
+            info = client.get(f"/api/sessions/{sid}").json()
+            assert info["running"] and info["external"]
+            assert client.get("/api/sessions").json()[0]["running"]
+            r = client.post(f"/api/sessions/{sid}/messages", json={"text": "steer?"})
+            assert r.status_code == 409
+        finally:
+            other.release()
+        info = client.get(f"/api/sessions/{sid}").json()
+        assert not info["running"] and not info["external"]
+
+
+def test_a_dropped_session_lock_is_released(tmp_path):
+    import gc
+
+    from toolloom.core.session import SessionStore
+
+    a, b = SessionStore(tmp_path), SessionStore(tmp_path)
+    sid = a.create(tmp_path).id
+    a.claim(sid)  # result discarded
+    gc.collect()
+    assert not b.busy(sid)

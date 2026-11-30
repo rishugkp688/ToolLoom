@@ -396,3 +396,21 @@ async def test_a_task_that_cannot_start_has_every_outcome_field(make_runtime, wo
     assert bad["status"] == "failed" and bad["error"]["stage"] == "start"
     assert set(bad) == set(good)
     await rt.aclose()
+
+
+async def test_delegate_refuses_a_session_running_in_another_process(make_runtime, workspace):
+    from toolloom.core.session import SessionStore
+
+    rt = make_runtime(["done"])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        sid = _sid(_text(await client.call_tool("delegate", {"task": "first"})))
+        other = SessionStore(rt.config.sessions_dir).claim(sid)  # e.g. the web UI's turn
+        try:
+            busy = await client.call_tool("delegate", {"task": "more", "session_id": sid})
+            assert busy.isError and "another ToolLoom process" in _text(busy)
+        finally:
+            other.release()
+        rt.fake.queue("ok")
+        again = await client.call_tool("delegate", {"task": "more", "session_id": sid})
+        assert not again.isError

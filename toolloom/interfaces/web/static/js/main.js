@@ -197,7 +197,7 @@ class App {
   async rename(s) {
     const title = prompt("Rename session", s.title || "");
     if (!title || !title.trim()) return;
-    await post(`/api/sessions/${s.id}/title`, { title: title.trim() });
+    try { await post(`/api/sessions/${s.id}/title`, { title: title.trim() }); } catch (err) { return toast(err.message, "error"); }
     if (this.session?.id === s.id) { this.session.title = title.trim(); this.paintTopbar(); }
     this.loadSessions();
   }
@@ -213,7 +213,7 @@ class App {
       input.replaceWith(el);
       const t = input.value.trim();
       if (save && t && t !== this.session.title) {
-        await post(`/api/sessions/${this.session.id}/title`, { title: t });
+        try { await post(`/api/sessions/${this.session.id}/title`, { title: t }); } catch (err) { return toast(err.message, "error"); }
         this.session.title = t;
         this.paintTopbar();
         this.loadSessions();
@@ -292,7 +292,7 @@ class App {
     return info.id;
   }
 
-  async openSession(id, { keepThread = false } = {}) {
+  async openSession(id, { keepThread = false, quiet = false } = {}) {
     this.detach();
     let info;
     try { info = await get(`/api/sessions/${id}`); }
@@ -316,15 +316,35 @@ class App {
       } else this.thread.replaceChildren(this.hero());
     }
     this.seq = info.last_seq || 0;
-    this.setRunning(info.running);
-    if (info.running) this.attach(id, this.seq);
+    this.setRunning(info.running, info.external);
+    if (info.external) this.watchExternal(id, info.messages.length);
+    else if (info.running) this.attach(id, this.seq);
     this.paintTopbar();
     this.renderSessions();
     this.panel.updateBadge();
     this.panel.render();
+    if (quiet) return;  // a background refresh: leave focus, sidebar and scroll alone
     if (innerWidth < 760) this.toggleSidebar(false);
     requestAnimationFrame(() => this.scrollBottom(true));
     this.composer.focus();
+  }
+
+  /** Another process (e.g. a subagent server started by Codex) is running this session:
+   *  there is no event stream here, so re-read it until it finishes. */
+  watchExternal(id, count) {
+    clearTimeout(this.externalTimer);
+    this.externalTimer = setTimeout(async () => {
+      if (this.session?.id !== id) return;
+      let info;
+      try { info = await get(`/api/sessions/${id}`); } catch { return this.watchExternal(id, count); }
+      if (this.session?.id !== id) return;
+      if (info.messages.length === count && info.external) return this.watchExternal(id, count);
+      const nearBottom = this.scroller.scrollHeight - this.scroller.scrollTop - this.scroller.clientHeight < 80;
+      const top = this.scroller.scrollTop;
+      await this.openSession(id, { quiet: true });
+      requestAnimationFrame(() => { if (nearBottom) this.scrollBottom(true); else this.scroller.scrollTop = top; });
+      if (!info.external) this.loadSessions();  // the run ended: clear the sidebar spinner
+    }, 2000);
   }
 
   async reloadSession() {
@@ -470,6 +490,7 @@ class App {
       try { await this.ensureSession(); } catch (err) { toast(err.message, "error"); return; }
     }
     const sid = this.session.id;
+    if (this.session.external) return toast("This session is running in another ToolLoom process; wait for it to finish", "warn");
     if (this.running) {
       const bubble = userBubble(text, { queued: true, images: this.imageUrls(sid, images) });
       bubble.classList.add("pending-steer");
@@ -505,6 +526,7 @@ class App {
   }
 
   stop() {
+    if (this.session?.external && this.running) return toast("This run belongs to another ToolLoom process (e.g. a subagent server); stop it there", "warn");
     if (this.session && this.running) post(`/api/sessions/${this.session.id}/stop`).catch(() => {});
   }
 
@@ -594,9 +616,9 @@ class App {
     }
   }
 
-  setRunning(on) {
+  setRunning(on, external = false) {
     this.running = on;
-    this.composer.setRunning(on);
+    this.composer.setRunning(on, external);
     document.title = on ? "● Working — ToolLoom" : (this.session?.title ? `${this.session.title} — ToolLoom` : "ToolLoom");
     this.renderSessions();
   }
