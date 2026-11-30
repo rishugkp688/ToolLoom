@@ -21,6 +21,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
+from mcp import types
 from mcp.server.fastmcp import Context, FastMCP
 
 from ..core.runtime import Runtime
@@ -30,6 +31,12 @@ from .render import describe_call, preview
 
 DEFAULT_MAX_DEPTH = 2
 MAX_LIVE = 8  # idle subagent sessions kept warm (their kernel state survives)
+MAX_COMMANDS = 20  # python runs listed in a report (the transcript has all)
+MAX_SCAN = 20_000  # files compared before/after a run to find changes made from python
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".toolloom", "node_modules", ".venv", "venv", "__pycache__",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".next", ".cache",
+}
 
 SUBAGENT_PROMPT = """\
 You are running as a subagent: another agent delegated this task to you and will read
@@ -41,13 +48,14 @@ Never claim success you did not check. Keep the report brief; your caller can in
 your transcript if it needs detail."""
 
 INSTRUCTIONS = """\
-ToolLoom subagent. `delegate` hands a self-contained task to a ToolLoom coding agent
-(its own model, Python kernel, skills and MCP servers, working in the given folder)
-and returns its final report plus a session_id. Write the task like a brief for a
-capable colleague with no context: goal, relevant files, constraints, how to verify,
-and what to report. Pass session_id back to continue the same session (it keeps its
-history and kernel state). `delegate_parallel` runs independent tasks at once. Use
-`transcript` to check the evidence behind a report.
+ToolLoom subagent: `delegate` runs a coding agent on a self-contained task and returns
+its report, status and session_id. A delegation can take minutes: from a ToolLoom
+`python` cell, pass a long timeout (e.g. timeout=1800) or the cell's limit cancels it.
+Write the task like a brief for a capable colleague with no context: goal, relevant
+files, constraints, how to verify, and what to report. Pass session_id back to
+continue the same session (it keeps its history and kernel state). `delegate_parallel`
+runs independent tasks at once. Use `transcript` to check the evidence behind a report.
+A failed delegation is an error result whose error.hint says what to fix before retrying.
 Parallel delegations in one folder can edit the same files; give them separate
 folders or keep them read-only."""
 
@@ -80,28 +88,185 @@ def _caller_workspace(ctx: Context) -> Path | None:
     return path.resolve() if path.is_absolute() and path.is_dir() else None
 
 
-def _report(final: str, sid: str, stop: str, stats: dict[str, Any]) -> str:
+def _snapshot(root: Path) -> dict[str, int] | None:
+    """{relative path: mtime_ns} for the workspace, or None if it has too many files to
+    compare (then only write/edit calls are reported)."""
+    out: dict[str, int] = {}
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in SKIP_DIRS:
+                        stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    out[os.path.relpath(entry.path, root)] = entry.stat().st_mtime_ns
+            except OSError:
+                continue
+            if len(out) > MAX_SCAN:
+                return None
+    return out
+
+
+def _diff(before: dict[str, int] | None, after: dict[str, int] | None) -> tuple[set, set]:
+    """(created or modified, deleted) between two snapshots."""
+    if before is None or after is None:
+        return set(), set()
+    changed = {p for p, t in after.items() if before.get(p) != t}
+    return changed, set(before) - set(after)
+
+
+def _shown_path(path: str, workspace: Path) -> str:
+    """A written file as the caller can use it: relative when it's in the workspace."""
+    target = Path(path).expanduser()
+    if not target.is_absolute():
+        return os.path.normpath(path)
+    try:
+        return str(target.resolve().relative_to(workspace.resolve()))
+    except ValueError:
+        return path
+
+
+def _error(
+    stage: str,
+    code: str,
+    message: str,
+    hint: str,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    http_status: int | None = None,
+    retryable: bool = False,
+) -> dict[str, Any]:
+    """The `error` field of a failed outcome; every failure has the same keys."""
+    return {
+        "stage": stage,  # start | model_call | agent
+        "provider": provider,
+        "model": model,
+        "code": code,
+        "http_status": http_status,
+        "retryable": retryable,
+        "message": message,
+        "hint": hint,
+    }
+
+
+def _hint(error: dict[str, Any], provider: str, model: str, spec: dict[str, Any]) -> str:
+    """A concrete next step for a failed delegation (what to fix, and whether to retry)."""
+    code = error.get("code")
+    if code == "auth":
+        env = spec.get("api_key_env")
+        if not spec.get("api_key") and env and not os.environ.get(env):
+            where = f"{env} is not set in the agent server's environment"
+        else:
+            where = "the configured key was refused"
+        source = (
+            f"Set {env} (in ~/.toolloom/.env, the ToolLoom checkout's .env, or the MCP "
+            "client's env for this server)"
+            if env
+            else f"Set providers.{provider}.api_key in ~/.toolloom/config.json"
+        )
+        return (
+            f"{provider} rejected the credentials ({where}). {source} and restart the "
+            "agent server, or pass a model_id on another provider. Retrying with the same "
+            "credentials will fail again."
+        )
+    if code == "rate_limit":
+        return f"{provider} is rate limiting; wait and retry, or pass a model_id elsewhere."
+    if code == "not_found":
+        return f"{provider} does not serve model {model!r}; pass a valid model_id."
+    if code == "context_overflow":
+        return "The context is full; retry without session_id with a narrower task."
+    if code in ("server", "connection"):
+        return (
+            f"{provider} is unavailable or unreachable; retry later (pass session_id to "
+            "keep the history)."
+        )
+    if code == "bad_request":
+        return f"{provider} refused the request; check model_id and effort for {model!r}."
+    return "See the transcript for details."
+
+
+def _outcome(final: str, sid: str, stop: str, stats: dict[str, Any]) -> dict[str, Any]:
+    """The structured result of one delegation."""
+    if stop in ("end_turn", "stop_sequence"):
+        status = "completed"
+    elif stop == "error":
+        status = "failed"
+    else:
+        status = "stopped"
+    return {
+        "status": status,  # completed | stopped (e.g. step limit) | failed
+        "stop_reason": stop,
+        "session_id": sid,
+        "report": final.strip(),
+        "error": stats["error"] if status == "failed" else None,
+        "files_changed": sorted(stats["files"]),
+        "files_deleted": sorted(stats["deleted"]),
+        "commands": stats["commands"][-MAX_COMMANDS:],
+        "work": {
+            k: stats[k]
+            for k in ("steps", "tool_calls", "tool_errors", "input_tokens", "output_tokens")
+        },
+    }
+
+
+def _report(out: dict[str, Any]) -> str:
+    """The outcome as text, for clients that read only the content."""
     status = {
-        "end_turn": "completed",
-        "stop_sequence": "completed",
-        "max_steps": "stopped: step limit reached before the agent finished",
-        "error": "failed: " + "; ".join(stats["errors"]) if stats["errors"] else "failed",
-    }.get(stop, f"stopped: {stop}")
-    tools = f"{stats['tool_calls']} tool calls"
-    if stats["tool_errors"]:
-        tools += f" ({stats['tool_errors']} failed)"
+        "completed": "completed",
+        "stopped": f"stopped: {out['stop_reason']}",
+        "failed": "failed",
+    }[out["status"]]
+    if out["stop_reason"] == "max_steps":
+        status = "stopped: step limit reached before the agent finished"
+    work = out["work"]
+    tools = f"{work['tool_calls']} tool calls"
+    if work["tool_errors"]:
+        tools += f" ({work['tool_errors']} failed)"
     lines = [
-        final.strip() or "(the agent ended without a final message)",
+        out["report"] or "(the agent ended without a final message)",
         "",
         "---",
-        f"session_id: {sid}",
+        f"session_id: {out['session_id']}",
         f"status: {status}",
-        f"work: {stats['steps']} model steps, {tools}; "
-        f"{stats['input_tokens']} in / {stats['output_tokens']} out tokens",
     ]
-    if stats["files"]:
-        lines.append("files written/edited: " + ", ".join(sorted(stats["files"])))
+    if err := out["error"]:
+        lines.append(
+            f"error: {err['code']} at {err['stage']} ("
+            + (f"{err['provider']}:{err['model']}, " if err["provider"] else "")
+            + (f"HTTP {err['http_status']}, " if err["http_status"] else "")
+            + f"retryable: {'yes' if err['retryable'] else 'no'}): {err['message']}"
+        )
+        lines.append(f"next step: {err['hint']}")
+    lines.append(
+        f"work: {work['steps']} model steps, {tools}; "
+        f"{work['input_tokens']} in / {work['output_tokens']} out tokens"
+    )
+    if out["files_changed"]:
+        lines.append("files created/modified: " + ", ".join(out["files_changed"]))
+    if out["files_deleted"]:
+        lines.append("files deleted: " + ", ".join(out["files_deleted"]))
+    if out["commands"]:
+        lines.append("commands run (transcript call_id gives the output):")
+        lines += [
+            f"  [{c['call_id']}] {'ok' if c['ok'] else 'error'}: {c['summary']}"
+            for c in out["commands"]
+        ]
     return "\n".join(lines)
+
+
+def _result(out: dict[str, Any]) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=_report(out))],
+        structuredContent=out,
+        isError=out["status"] == "failed",
+    )
 
 
 def _transcript(messages: list, tail: int, call_id: str | None) -> str:
@@ -165,7 +330,7 @@ def create_agent_server(
         max_steps: int | None,
         effort: str | None = None,
         label: str = "",
-    ) -> str:
+    ) -> dict[str, Any]:
         nonlocal tick
         if depth >= max_depth:
             raise ValueError(
@@ -198,12 +363,16 @@ def create_agent_server(
 
         final, stop = "", "error"
         writes: dict[str, str] = {}
+        runs: dict[str, dict[str, Any]] = {}
         stats: dict[str, Any] = {
-            "steps": 0, "tool_calls": 0, "tool_errors": 0,
-            "input_tokens": 0, "output_tokens": 0, "files": set(), "errors": [],
+            "steps": 0, "tool_calls": 0, "tool_errors": 0, "input_tokens": 0,
+            "output_tokens": 0, "files": set(), "deleted": set(), "commands": [],
+            "error": None,
         }
         live.task = asyncio.current_task()
+        before: dict[str, int] | None = None
         try:
+            before = await asyncio.to_thread(_snapshot, live.workspace)
             async with aclosing(live.run(task)) as events:
                 async for ev in events:
                     kind = ev["type"]
@@ -223,26 +392,55 @@ def create_agent_server(
                         args = ev["arguments"]
                         if ev["name"] in ("write", "edit") and isinstance(args.get("path"), str):
                             writes[ev["id"]] = args["path"]
+                        elif ev["name"] == "python":
+                            runs[ev["id"]] = {
+                                "call_id": ev["id"],
+                                "summary": describe_call("python", args),
+                                "ok": False,
+                            }
                         await ctx.report_progress(
                             stats["tool_calls"],
                             message=f"{label}{ev['name']}: {describe_call(ev['name'], args)}"[:200],
                         )
                     elif kind == "tool_result":
                         path = writes.pop(ev["id"], None)
+                        if (run := runs.pop(ev["id"], None)) is not None:
+                            run["ok"] = not ev["is_error"]
+                            stats["commands"].append(run)
                         if ev["is_error"]:
                             stats["tool_errors"] += 1
                         elif path is not None:
-                            stats["files"].add(path)
+                            stats["files"].add(_shown_path(path, live.workspace))
                     elif kind == "error":
-                        stats["errors"].append(ev["message"])
+                        provider, model_name = runtime.gateway.resolve(live.agent.model)
+                        spec = runtime.config.providers.get(provider.name, {})
+                        err = _error(
+                            "model_call", ev.get("code") or "provider", ev["message"], "",
+                            provider=provider.name, model=model_name,
+                            http_status=ev.get("http_status"),
+                            retryable=bool(ev.get("retryable")),
+                        )
+                        err["hint"] = _hint(err, provider.name, model_name, spec)
+                        stats["error"] = err
                     elif kind == "done":
                         stop = ev["stop_reason"]
+        except Exception as exc:  # noqa: BLE001 - a bug or a non-provider failure
+            stop = "error"
+            stats["error"] = _error(
+                "agent", "internal", f"{type(exc).__name__}: {exc}",
+                "ToolLoom failed inside the agent loop; the transcript shows how far it got. "
+                "Retrying may not help.",
+            )
         finally:
             live.agent.config = base
             live.task = None
             used[live.id] = tick
             await evict()
-        return _report(final, live.id, stop, stats)
+        # Files changed by any means (python, sh(), a script), not only write/edit.
+        changed, deleted = _diff(before, await asyncio.to_thread(_snapshot, live.workspace))
+        stats["files"] = (stats["files"] | changed) - deleted
+        stats["deleted"] = deleted
+        return _outcome(final, live.id, stop, stats)
 
     @server.tool()
     async def delegate(
@@ -253,8 +451,14 @@ def create_agent_server(
         model_id: str | None = None,
         max_steps: int | None = None,
         effort: str | None = None,
-    ) -> str:
+    ) -> types.CallToolResult:
         """Run a ToolLoom agent on `task` and return its final report.
+
+        The result is the report as text plus a structured outcome: status (completed,
+        stopped, failed), stop_reason, session_id, report, files_changed, commands (each
+        python run with its call_id and ok flag), work counts, and on failure error
+        {stage, provider, model, code, http_status, retryable, message, hint}. A failed
+        delegation is an error result; follow error.hint before retrying.
 
         task: a self-contained brief (goal, files, constraints, how to verify, what to report).
         session_id: continue an earlier delegation instead of starting fresh.
@@ -266,7 +470,9 @@ def create_agent_server(
         effort: reasoning effort, one of low, medium, high, xhigh, max, or "default"
           (kept for later turns of the session). Lower is cheaper and faster.
         """
-        return await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps, effort)
+        return _result(
+            await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps, effort)
+        )
 
     @server.tool()
     async def delegate_parallel(
@@ -276,11 +482,12 @@ def create_agent_server(
         model_id: str | None = None,
         max_steps: int | None = None,
         effort: str | None = None,
-    ) -> list[str]:
+    ) -> types.CallToolResult:
         """Run several independent tasks at once, each in a fresh session, and return
-        a list of reports in task order (each has the same fields as `delegate`'s).
-        workspace_dirs, if given, pairs one folder with each task; tasks sharing a
-        folder must not edit the same files."""
+        their outcomes in task order (one text report each, and a structured list with
+        the same fields as `delegate`'s; check each status, since one task failing
+        doesn't fail the call). workspace_dirs, if given, pairs one folder with each
+        task; tasks sharing a folder must not edit the same files."""
         if depth >= max_depth:
             raise ValueError(
                 f"subagent depth limit reached ({depth}/{max_depth}); do the tasks yourself"
@@ -295,14 +502,24 @@ def create_agent_server(
             ),
             return_exceptions=True,
         )
-        reports = []
+        outcomes: list[dict[str, Any]] = []
+        texts: list[types.TextContent] = []
         for res in results:
             if isinstance(res, BaseException):
                 if not isinstance(res, Exception):
                     raise res
-                res = f"failed to start: {res}"
-            reports.append(res)
-        return reports
+                res = {
+                    "status": "failed", "stop_reason": "error", "session_id": None,
+                    "report": "", "files_changed": [], "commands": [], "work": None,
+                    "error": _error("start", "invalid_request", str(res),
+                                    "Fix the request and retry."),
+                }
+                text = f"failed to start: {res['error']['message']}"
+            else:
+                text = _report(res)
+            outcomes.append(res)
+            texts.append(types.TextContent(type="text", text=text))
+        return types.CallToolResult(content=texts, structuredContent={"result": outcomes})
 
     @server.tool()
     async def transcript(session_id: str, tail: int = 30, call_id: str | None = None) -> str:

@@ -110,8 +110,8 @@ Details worth knowing:
 
 - **Every tool call gets exactly one recorded result.** If the user interrupts while
   tools are pending, or the interface stops reading the event stream mid-batch, each
-  pending call is recorded with an explicit `[interrupted by the user]` error. If the process dies mid-call, loading the
-  session adds `[interrupted: no result was recorded]` results, so the transcript
+  pending call is recorded with an explicit `[interrupted by the user]` error. If the
+  process dies mid-call, loading the session adds `[interrupted: no result was recorded]` results, so the transcript
   stays valid for every provider.
 - **Interrupts reach the tool.** The MCP client doesn't tell a server when its caller
   gives up, so when a turn is stopped mid-call `ToolHub` sends MCP's
@@ -123,7 +123,8 @@ Details worth knowing:
 - **Output limit.** If a reply is cut off by the output token limit, the agent asks
   the model to continue, up to `auto_continue` times (default 2).
 - **Context overflow.** If the provider rejects the request as too long, the agent
-  compacts once and retries.
+  compacts once and retries. A rate limit (429) is never mistaken for one, even when
+  its message mentions tokens.
 - **Approval.** `Agent.approve` is an optional async hook that returns `True` to run
   a call. The core never asks for confirmation itself; the CLI's `--confirm` flag is
   one implementation of this hook.
@@ -146,7 +147,7 @@ interface; the web server forwards them as Server-Sent Events unchanged.
 | `tool_result` | `id`, `name`, `content`, `images`, `is_error`, `duration_ms` | Its result; `images` are `{"media_type", "data"}` dicts |
 | `compaction` | `summary`, `auto` | Older history was summarised |
 | `notice` | `text` | Something the user should know, such as pruning |
-| `error` | `message` | The turn failed |
+| `error` | `message`, `code`, `http_status`, `retryable` | The turn failed. `code` classifies a failed model call: `auth`, `rate_limit`, `not_found`, `context_overflow`, `server`, `connection`, `bad_request` or `provider` |
 | `title` | `title` | The session got an AI title |
 | `done` | `stop_reason` | The turn ended: `end_turn`, `max_steps`, `error`, `interrupted`… |
 
@@ -221,14 +222,14 @@ one of two modes:
   The built-in workspace server is direct with unprefixed names (`read`, `write`,
   `edit`, `python`). Other direct servers are named `server__tool`.
 - **code** (the default for external servers): the tools are not sent to the model.
-  They become `mcp.<server>.<tool>(**kwargs)` functions in the kernel, and
-  Python-style signatures for them are written into the system prompt. Tool and
+  They become `mcp.<server>.<tool>(...)` functions in the kernel (arguments by
+  position in signature order, or by name), and Python-style signatures for them are written into the system prompt. Tool and
   argument names that aren't valid Python identifiers are shown with underscores
   (`max-results` becomes `max_results`) and mapped back before the call.
 
 Sessions with identical MCP server settings share a connection. A different
-transport, set of headers or call timeout gets its own connection. Each session's `ToolHub` adds
-that session's workspace to every `tools/call` as `_meta["toolloom/workspace"]`.
+transport, set of headers or call timeout gets its own connection. Each session's
+`ToolHub` adds that session's workspace to every `tools/call` as `_meta["toolloom/workspace"]`.
 Servers that don't know the key ignore it; `toolloom agent-server` uses it as the
 default folder for a delegation.
 

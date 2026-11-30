@@ -27,6 +27,16 @@ from .types import (
 
 API_VERSION = "2023-06-01"
 _STOP = {"model_context_window_exceeded": "context_overflow"}
+# Errors sent inside the event stream (no HTTP status): error type -> (code, retryable)
+_STREAM_ERRORS = {
+    "overloaded_error": ("server", True),
+    "api_error": ("server", True),
+    "rate_limit_error": ("rate_limit", True),
+    "authentication_error": ("auth", False),
+    "permission_error": ("auth", False),
+    "not_found_error": ("not_found", False),
+    "invalid_request_error": ("bad_request", False),
+}
 _FAMILY = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)")
 
 
@@ -137,7 +147,14 @@ class AnthropicProvider(HttpProvider):
                 continue
             kind = frame.get("type", event)
             if kind == "error":
-                raise ProviderError(f"{self.name}: {self._redact(json.dumps(frame.get('error')))}")
+                error = frame.get("error") or {}
+                code, retryable = _STREAM_ERRORS.get(
+                    error.get("type") if isinstance(error, dict) else None, (None, False)
+                )
+                raise ProviderError(
+                    f"{self.name}: {self._redact(json.dumps(error))}",
+                    code=code, retryable=retryable,
+                )
             if kind == "message_stop":
                 done = True
                 break
@@ -184,7 +201,10 @@ class AnthropicProvider(HttpProvider):
                     usage.input_tokens = int(u["input_tokens"])
 
         if stop is None and not done:
-            raise ProviderError(f"{self.name}: stream ended before the message finished")
+            raise ProviderError(
+                f"{self.name}: stream ended before the message finished",
+                retryable=True, code="connection",
+            )
         stop = stop or "end_turn"
         text, thinking, calls, raw = [], [], [], []
         for _, block in sorted(blocks.items()):

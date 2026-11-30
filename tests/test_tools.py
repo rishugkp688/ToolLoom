@@ -143,6 +143,23 @@ async def test_kernel_holds_lock_until_interrupt_finishes(workspace):
         await k.close()
 
 
+async def test_code_mode_accepts_positional_args_in_signature_order(workspace):
+    hub, kernel = await make_hub(workspace)
+    try:
+        out = await hub.call("python", {"code": "mcp.calc.add(2, 3), mcp.calc.add(2, b=5)"})
+        assert not out.is_error and out.text.strip() == "(5, 7)"
+        out = await hub.call("python", {"code": "try:\n    mcp.calc.fail('pos-boom')\n"
+                                                "except ToolError as e:\n    print('caught', e)"})
+        assert "caught" in out.text and "pos-boom" in out.text
+        out = await hub.call("python", {"code": "mcp.calc.add(1, 2, 3)"})
+        assert out.is_error and "takes 2 positional" in out.text and "['a', 'b']" in out.text
+        out = await hub.call("python", {"code": "mcp.calc.add(1, a=2)"})
+        assert out.is_error and "multiple values for argument 'a'" in out.text
+    finally:
+        await hub.close()
+        await kernel.close()
+
+
 async def test_code_mode_calls_mcp_tools_from_python(workspace):
     hub, kernel = await make_hub(workspace)
     try:

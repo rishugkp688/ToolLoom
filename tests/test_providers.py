@@ -90,6 +90,30 @@ async def test_openai_http_error_is_redacted_and_typed():
         raise AssertionError("expected ProviderError")
 
 
+async def test_http_error_codes_and_retryable():
+    """An exhausted 503 stays retryable; a 401 is an auth failure nobody should retry."""
+    for status, code, retryable in ((401, "auth", False), (503, "server", True)):
+        p = OpenAIProvider(name="t", base_url="http://x", api_key="K", max_retries=0,
+                           client=client(b'{"error":"nope"}', status))
+        with pytest.raises(ProviderError) as info:
+            await run(p)
+        assert (info.value.code, info.value.retryable) == (code, retryable)
+
+
+async def test_streamed_errors_are_classified():
+    """Errors sent inside the event stream have no status; their type decides."""
+    body = b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error"}}\n\n'
+    p = AnthropicProvider(name="a", base_url="http://x/v1", api_key="K", client=client(body))
+    with pytest.raises(ProviderError) as info:
+        await run(p)
+    assert (info.value.code, info.value.retryable) == ("server", True)
+    # a rate limit that mentions tokens is not a full context window
+    limited = ProviderError("t HTTP 429: too many tokens per minute", status=429)
+    assert not limited.is_context_overflow and limited.code == "rate_limit"
+    too_long = ProviderError("a: prompt is too long", code="bad_request")
+    assert too_long.code == "context_overflow"
+
+
 @pytest.mark.parametrize(("adapter", "partial"), [
     (OpenAIProvider, {"choices": [{"delta": {"tool_calls": [
         {"index": 0, "id": "c1", "function": {"name": "write", "arguments": "{}"}}

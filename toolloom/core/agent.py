@@ -3,6 +3,9 @@
 Event types:
   user, text_delta, reasoning_delta, tool_call_delta, assistant, tool_start,
   tool_result, compaction, notice, error, title, done
+
+An ``error`` event (a failed model call) carries ``message``, ``code`` (see
+``ProviderError``), ``http_status`` and ``retryable``.
 """
 
 from __future__ import annotations
@@ -178,18 +181,20 @@ class Agent:
                     try:
                         summary = await self.context.compact(self.model, window)
                     except Exception as inner:  # noqa: BLE001
-                        yield {"type": "error", "message": f"{exc} (compaction failed: {inner})"}
+                        yield _error(exc, f"{exc} (compaction failed: {inner})")
                         yield {"type": "done", "stop_reason": "error"}
                         return
                     if summary:
                         yield {"type": "compaction", "summary": summary, "auto": True}
                         continue
-                yield {"type": "error", "message": str(exc)}
+                yield _error(exc)
                 yield {"type": "done", "stop_reason": "error"}
                 return
 
             if completion is None:
-                yield {"type": "error", "message": "provider stream ended without a completion"}
+                yield _error(ProviderError(
+                    "provider stream ended without a completion", retryable=True
+                ))
                 yield {"type": "done", "stop_reason": "error"}
                 return
 
@@ -297,3 +302,14 @@ async def _closing(iterator: Any) -> AsyncIterator[Any]:
 
 def _image_dicts(images: list[Image]) -> list[dict[str, str]]:
     return [{"media_type": i.media_type, "data": i.data} for i in images]
+
+
+def _error(exc: ProviderError, message: str | None = None) -> dict[str, Any]:
+    """An ``error`` event for a failed model call, classified for callers to act on."""
+    return {
+        "type": "error",
+        "message": message or str(exc),
+        "code": exc.code,
+        "http_status": exc.status,
+        "retryable": exc.retryable,
+    }

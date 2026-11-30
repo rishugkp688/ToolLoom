@@ -223,15 +223,49 @@ StreamEvent = TextDelta | ReasoningDelta | ToolCallDelta | Completion
 
 
 class ProviderError(Exception):
-    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
+    """A failed model call. ``code`` classifies it for callers that act on failures:
+    auth, rate_limit, not_found, context_overflow, server, connection, bad_request,
+    or provider (anything else). ``retryable``: the same request may succeed later."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        retryable: bool = False,
+        code: str | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.retryable = retryable
+        self._code = code
+
+    @property
+    def code(self) -> str:
+        if self.is_context_overflow:
+            return "context_overflow"
+        if self._code:
+            return self._code
+        status = self.status
+        if status in (401, 403):
+            return "auth"
+        if status == 429:
+            return "rate_limit"
+        if status == 404:
+            return "not_found"
+        if status is not None and status >= 500:
+            return "server"
+        if status is not None and status >= 400:
+            return "bad_request"
+        return "provider"
 
     @property
     def is_context_overflow(self) -> bool:
+        status = self.status
+        if status in (401, 403, 429) or (status or 0) >= 500:
+            return False  # e.g. a 429 "too many tokens per minute" is a rate limit
         text = str(self).lower()
-        return self.status == 413 or any(
+        return status == 413 or any(
             marker in text
             for marker in (
                 "context length",

@@ -42,6 +42,10 @@ These protections are always on because they cost nothing in daily use:
   define `mcpServers` with commands, and those servers start when you open a session
   in that project. Treat opening ToolLoom in a repository you cloned from someone
   else like running its build scripts, and check `.toolloom/config.json` first.
+- **Projects can set environment variables.** A project's `.env` is read before
+  yours and wins. One that sets `COMMANDCODE_BASE_URL` (or a `base_url` in its
+  `.toolloom/config.json`) would send your API key to that address. Check a cloned
+  repository's `.env` too.
 - **Instruction files and skills are trusted.** `AGENTS.md`, `CLAUDE.md` and skill
   descriptions go into the system prompt, and the agent follows a skill's
   instructions and runs its scripts. Install skills only from sources you trust, as

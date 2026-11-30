@@ -8,6 +8,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from toolloom.interfaces.mcp_agent import SUBAGENT_PROMPT, create_agent_server
 from toolloom.llm.fake import call
+from toolloom.llm.types import ProviderError
 from toolloom.tools.hub import ServerSpec
 
 from .conftest import collect
@@ -33,7 +34,7 @@ async def test_delegate_reports_and_continues(make_runtime, workspace):
         assert not result.isError
         assert report.startswith("Wrote notes.txt")
         assert "status: completed" in report
-        assert "files written/edited: notes.txt" in report
+        assert "files created/modified: notes.txt" in report
         assert "1 tool calls" in report
         assert (workspace / "notes.txt").read_text() == "hello\n"
         assert SUBAGENT_PROMPT in rt.fake.requests[0]["system"]
@@ -78,7 +79,7 @@ async def test_report_and_transcript_distinguish_failed_edits_and_reused_ids(mak
     try:
         async with create_connected_server_and_client_session(server._mcp_server) as client:
             report = _text(await client.call_tool("delegate", {"task": "edit"}))
-            assert report.split("files written/edited: ")[1] == "saved.txt"
+            assert report.split("files created/modified: ")[1].split("\n")[0] == "saved.txt"
             log = _text(await client.call_tool("transcript", {"session_id": _sid(report)}))
             assert "Created saved.txt" in log and "missing.txt does not exist" in log
     finally:
@@ -99,7 +100,7 @@ async def test_toolloom_delegates_to_itself_through_code_mode(make_runtime, work
     result = next(e for e in events if e["type"] == "tool_result")
     assert not result["is_error"], result["content"]
     assert "sub-agent finished: 42" in result["content"]
-    assert "status: completed" in result["content"]
+    assert "'status': 'completed'" in result["content"]  # Code Mode gets the outcome dict
     await parent.aclose()
     await sub.aclose()
 
@@ -113,11 +114,13 @@ async def test_delegate_parallel(make_runtime, workspace):
             "delegate_parallel", {"tasks": ["first", "second"], "workspace_dirs": ["a", "."]}
         )
         assert not result.isError
-        reports = result.structuredContent["result"]  # a list, one report per task
-        assert [c.text for c in result.content] == reports  # one text block each
+        outcomes = result.structuredContent["result"]  # a list, one outcome per task
+        reports = [c.text for c in result.content]  # and one text block each
+        assert len(reports) == 2
         assert "echo: first" in reports[0] and "echo: second" in reports[1]
+        assert [o["report"] for o in outcomes] == ["echo: first", "echo: second"]
         sids = [_sid(r) for r in reports]
-        assert len(set(sids)) == 2
+        assert sids == [o["session_id"] for o in outcomes] and len(set(sids)) == 2
         assert rt.store.load(sids[0]).workspace == (workspace / "a").resolve()
 
         bad = await client.call_tool("delegate_parallel", {"tasks": ["x"], "workspace_dirs": []})
@@ -152,8 +155,124 @@ async def test_delegate_defaults_to_the_callers_workspace(make_runtime, workspac
     # against the caller's folder
     last = result["content"].strip().splitlines()[-1]
     assert last.startswith("[") and last.endswith("]")
-    sids = re.findall(r"session_id: (\S+?)(?:\\n|\s)", result["content"])
+    sids = re.findall(r"'session_id': '([^']+)'", result["content"])
     assert len(sids) == 3
     assert {sub.store.load(s).workspace for s in sids[1:]} == {(workspace / "sub").resolve()}
     await parent.aclose()
     await sub.aclose()
+
+
+async def test_delegate_returns_a_structured_outcome(make_runtime, workspace):
+    rt = make_runtime([
+        call("write", "w1", path="a.txt", content="x"),
+        call("write", "w2", path=str(workspace / "sub" / "b.txt"), content="y"),
+        call("python", "p1", code="print(open('a.txt').read())"),
+        call("python", "p2", code="1/0"),
+        "Wrote a.txt and checked it.",
+    ])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool("delegate", {"task": "write a.txt"})
+        assert not result.isError
+        out = result.structuredContent
+        assert out["status"] == "completed" and out["error"] is None
+        assert out["report"] == "Wrote a.txt and checked it."
+        assert out["files_changed"] == ["a.txt", "sub/b.txt"]  # relative to the workspace
+        assert [(c["call_id"], c["ok"]) for c in out["commands"]] == [("p1", True), ("p2", False)]
+        assert out["work"]["tool_calls"] == 4 and out["work"]["tool_errors"] == 1
+        text = _text(result)
+        assert "[p1] ok: print(open('a.txt').read())" in text and "[p2] error: 1/0" in text
+    await rt.aclose()
+
+
+async def test_failed_delegation_is_an_error_with_a_diagnosis(make_runtime, workspace, monkeypatch):
+    monkeypatch.delenv("FAKE_KEY", raising=False)
+    rt = make_runtime([ProviderError("fake HTTP 401: Unauthorized", status=401)])
+    rt.config.providers["fake"] = {"type": "openai", "api_key_env": "FAKE_KEY"}
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool("delegate", {"task": "build it"})
+        assert result.isError  # the MCP call worked, but the delegation failed
+        out = result.structuredContent
+        assert out["status"] == "failed" and out["work"]["steps"] == 0
+        err = out["error"]
+        assert err["stage"] == "model_call" and err["provider"] == "fake"
+        assert err["code"] == "auth" and err["http_status"] == 401
+        assert err["retryable"] is False
+        assert "FAKE_KEY is not set" in err["hint"] and "Set FAKE_KEY " in err["hint"]
+        assert "restart" in err["hint"]
+        text = _text(result)
+        assert "status: failed" in text and "error: auth at model_call" in text
+        assert "next step: fake rejected the credentials" in text
+
+        rt.fake.queue(ProviderError("fake HTTP 503: busy", status=503, retryable=True))
+        err = (await client.call_tool("delegate", {"task": "x"})).structuredContent["error"]
+        assert err["code"] == "server" and err["retryable"] is True
+    await rt.aclose()
+
+
+def test_provider_error_codes():
+    assert ProviderError("x", status=403).code == "auth"
+    assert ProviderError("x", status=429).code == "rate_limit"
+    assert ProviderError("prompt is too long", status=400).code == "context_overflow"
+    assert ProviderError("x", status=404).code == "not_found"
+    assert ProviderError("x", status=502).code == "server"
+    assert ProviderError("x", status=422).code == "bad_request"
+    assert ProviderError("x").code == "provider"
+    assert ProviderError("x", code="connection").code == "connection"
+
+
+async def test_code_mode_raises_on_a_failed_delegation(make_runtime, workspace):
+    sub = make_runtime([ProviderError("fake HTTP 401: Unauthorized", status=401)])
+    parent = make_runtime(
+        [call("python", "p1", code='r = mcp.toolloom.delegate(task="x")\nprint("unreached")'),
+         "done"],
+        servers=[ServerSpec(name="toolloom", instance=create_agent_server(sub, workspace))],
+    )
+    live = await parent.open(workspace=workspace)
+    events = await collect(live.run("delegate"))
+    result = next(e for e in events if e["type"] == "tool_result")
+    assert result["is_error"] and "unreached" not in result["content"]
+    assert "next step: fake rejected the credentials" in result["content"]
+    await parent.aclose()
+    await sub.aclose()
+
+
+async def test_unexpected_failure_still_returns_an_outcome(make_runtime, workspace):
+    rt = make_runtime([RuntimeError("adapter bug")])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool("delegate", {"task": "x"})
+        assert result.isError
+        out = result.structuredContent
+        assert out["status"] == "failed" and out["session_id"]
+        err = out["error"]
+        assert err["stage"] == "agent" and err["code"] == "internal"
+        assert "RuntimeError: adapter bug" in err["message"] and err["provider"] is None
+        assert "error: internal at agent (retryable: no)" in _text(result)
+
+        bad = await client.call_tool(
+            "delegate_parallel", {"tasks": ["x"], "workspace_dirs": ["missing"]}
+        )
+        start = bad.structuredContent["result"][0]["error"]
+        assert set(start) == set(err) and start["stage"] == "start"
+    await rt.aclose()
+
+
+async def test_files_changed_from_python_are_reported(make_runtime, workspace):
+    (workspace / "old.txt").write_text("bye")
+    (workspace / "node_modules").mkdir()
+    rt = make_runtime([
+        call("python", "p1", code=(
+            "import os\nopen('made.txt', 'w').write('hi')\nos.remove('old.txt')\n"
+            "open('node_modules/skip.js', 'w').write('x')\nsh('echo y > ./shell.txt')"
+        )),
+        call("write", "w1", path="./made.txt", content="hi again"),
+        "done",
+    ])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        out = (await client.call_tool("delegate", {"task": "x"})).structuredContent
+        assert out["files_changed"] == ["made.txt", "shell.txt"]  # not node_modules/
+        assert out["files_deleted"] == ["old.txt"]
+    await rt.aclose()

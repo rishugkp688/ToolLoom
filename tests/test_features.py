@@ -278,3 +278,27 @@ def test_git_skill_selection_stays_within_checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", clone)
     with pytest.raises(ValueError, match="inside the cloned repository"):
         install_url(tmp_path / "installed", "https://github.com/example/notes/tree/main/skills")
+
+
+def test_checkout_env_is_read_last(tmp_path, monkeypatch):
+    """An MCP client starts `uv run --project <checkout> toolloom agent-server` from its
+    own folder; the key in the checkout's .env must still be found, with lower priority."""
+    from toolloom import config as config_module
+
+    checkout, project = tmp_path / "checkout", tmp_path / "project"
+    checkout.mkdir()
+    project.mkdir()
+    (checkout / ".env").write_text("TL_TEST_KEY=from-checkout\nTL_TEST_OTHER=checkout\n")
+    (project / ".env").write_text("TL_TEST_OTHER=project\n")
+    monkeypatch.setattr(config_module, "CHECKOUT", checkout)
+    monkeypatch.setenv("TOOLLOOM_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(project)
+    for key in ("TL_TEST_KEY", "TL_TEST_OTHER"):
+        monkeypatch.delenv(key, raising=False)
+    config_module.load_config(project)
+    import os
+
+    assert os.environ["TL_TEST_KEY"] == "from-checkout"
+    assert os.environ["TL_TEST_OTHER"] == "project"  # the workspace's .env wins
+    for key in ("TL_TEST_KEY", "TL_TEST_OTHER"):
+        monkeypatch.delenv(key, raising=False)

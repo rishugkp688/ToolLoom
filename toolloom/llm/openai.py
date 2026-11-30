@@ -147,7 +147,10 @@ class OpenAIProvider(HttpProvider):
                     finish = choice["finish_reason"]
 
         if finish is None and not done:
-            raise ProviderError(f"{self.name}: stream ended before the completion finished")
+            raise ProviderError(
+                f"{self.name}: stream ended before the completion finished",
+                retryable=True, code="connection",
+            )
 
         tool_calls = [
             ToolCall(

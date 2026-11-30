@@ -111,6 +111,7 @@ class HttpProvider:
                         raise ProviderError(
                             f"{self.name} HTTP {response.status_code}: {self._redact(body)[:1000]}",
                             status=response.status_code,
+                            retryable=response.status_code in RETRYABLE_STATUS,
                         )
                     async for event in _parse_sse(response):
                         yield event
@@ -119,17 +120,22 @@ class HttpProvider:
                 if attempt <= self.max_retries:
                     await asyncio.sleep(_backoff(attempt, {}))
                     continue
-                raise ProviderError(f"{self.name}: cannot connect to {url}: {exc}") from exc
+                raise ProviderError(
+                    f"{self.name}: cannot connect to {url}: {exc}",
+                    retryable=True, code="connection",
+                ) from exc
             except httpx.HTTPError as exc:
                 raise ProviderError(
-                    f"{self.name}: transport error: {exc!r}", retryable=True
+                    f"{self.name}: transport error: {exc!r}", retryable=True, code="connection"
                 ) from exc
 
     async def _get_json(self, path: str, headers: dict[str, str]) -> Any:
         try:
             response = await self._get_client().get(f"{self.base_url}{path}", headers=headers)
         except httpx.HTTPError as exc:
-            raise ProviderError(f"{self.name}: {exc!r}") from exc
+            raise ProviderError(
+                f"{self.name}: {exc!r}", retryable=True, code="connection"
+            ) from exc
         if response.status_code >= 400:
             raise ProviderError(
                 f"{self.name} HTTP {response.status_code}: {self._redact(response.text)[:500]}",

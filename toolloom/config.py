@@ -28,6 +28,9 @@ from .core.agent import AgentConfig
 from .core.context import ContextConfig
 from .llm.types import check_effort
 
+# The folder above the package: a source checkout's root (where `.env.example` lives).
+CHECKOUT = Path(__file__).resolve().parent.parent
+
 DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     "commandcode": {
         "type": "commandcode",
@@ -83,7 +86,9 @@ def load_config(workspace: Path | None = None) -> Config:
     workspace = Path(workspace or os.getcwd())
     _load_dotenv([workspace / ".env", Path.cwd() / ".env"])
     home = Path(os.environ.get("TOOLLOOM_HOME", Path.home() / ".toolloom")).expanduser().resolve()
-    _load_dotenv([home / ".env"])
+    # Last, the .env of the ToolLoom checkout itself: an MCP client such as Codex starts
+    # `uv run --project <checkout> toolloom agent-server` from its own project folder.
+    _load_dotenv([home / ".env", CHECKOUT / ".env"])
 
     merged: dict[str, Any] = {"providers": {n: dict(p) for n, p in DEFAULT_PROVIDERS.items()}}
     global_config = _read_json(home / "config.json")

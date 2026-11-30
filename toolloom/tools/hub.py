@@ -304,14 +304,20 @@ class ToolHub:
         return {py_name(c.name): c for c in self.connections.values() if c.spec.mode == "code"}
 
     def code_index(self) -> dict[str, dict[str, list[Any]]]:
-        """{py_server: {py_tool: [server, tool, {py_arg: arg}]}} for the kernel.
+        """{py_server: {py_tool: [server, tool, {py_arg: arg}, [py_arg, ...]]}} for the kernel.
 
-        The last item maps argument names that aren't Python identifiers (shown in the
-        signature as py_name(arg)) back to the names the server expects.
+        The third item maps argument names that aren't Python identifiers (shown in the
+        signature as py_name(arg)) back to the names the server expects; the fourth is
+        the parameter order of the documented signature, for binding positional args.
         """
         return {
             server: {
-                py_name(t.name): [conn.name, t.name, _arg_renames(t.inputSchema)]
+                py_name(t.name): [
+                    conn.name,
+                    t.name,
+                    _arg_renames(t.inputSchema),
+                    [py_name(k) for k, _, _ in _ordered_props(t.inputSchema)],
+                ]
                 for t in conn.tools
             }
             for server, conn in self._code().items()
@@ -405,11 +411,17 @@ def _arg_renames(schema: dict[str, Any] | None) -> dict[str, str]:
     return {py_name(k): k for k in props if py_name(k) != k}
 
 
-def _signature(schema: dict[str, Any] | None) -> str:
+def _ordered_props(schema: dict[str, Any] | None) -> list[tuple[str, dict[str, Any], bool]]:
+    """(key, prop, required) in signature order: required first, then optional."""
     props = (schema or {}).get("properties") or {}
     required = set((schema or {}).get("required") or [])
+    items = [(k, p if isinstance(p, dict) else {}, k in required) for k, p in props.items()]
+    return sorted(items, key=lambda item: not item[2])
+
+
+def _signature(schema: dict[str, Any] | None) -> str:
     params = []
-    for key, prop in props.items():
+    for key, prop, is_required in _ordered_props(schema):
         kind = prop.get("type")
         if isinstance(kind, list):
             hint = " | ".join(_PY_TYPES.get(k, k) for k in kind)
@@ -418,9 +430,7 @@ def _signature(schema: dict[str, Any] | None) -> str:
         else:
             hint = _PY_TYPES.get(kind, "Any")
         param = f"{py_name(key)}: {hint}"
-        if key not in required:
-            default = prop.get("default")
-            param += f" = {default!r}"
-        params.append((key in required, param))
-    params.sort(key=lambda p: not p[0])
-    return ", ".join(p for _, p in params)
+        if not is_required:
+            param += f" = {prop.get('default')!r}"
+        params.append(param)
+    return ", ".join(params)

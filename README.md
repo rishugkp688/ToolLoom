@@ -52,8 +52,10 @@ spot, and it saves what worked as a skill so the next session starts with it.
   limit. All of it is calibrated against the provider's real token counts, with
   automatic recovery from context-overflow errors.
 - **Usable as a subagent.** `toolloom agent-server` lets Claude Code, Codex or
-  ToolLoom itself delegate tasks to a cheaper model and get back a short report
-  with evidence ([details](docs/extending.md#toolloom-as-a-subagent)).
+  ToolLoom itself delegate tasks to a cheaper model. Each delegation returns a short
+  report plus a structured outcome: its status, the files it changed, the checks it
+  ran (each traceable to its output), and on failure an error code with the next step
+  ([details](docs/extending.md#toolloom-as-a-subagent)).
 - **Swappable layers.** The LLM gateway, the agent core and the interfaces are
   separate packages. The CLI and the web UI are both thin clients of the same
   `Runtime`.
@@ -135,7 +137,7 @@ server defaults. The browser also remembers your recent workspace and model.
 - [Skills and Python](docs/skills-and-python.md): the kernel helpers, skills, images
   and the toolbox, with examples.
 - [Extending ToolLoom](docs/extending.md): adding an MCP server, a provider or an
-  interface.
+  interface, and using ToolLoom as a subagent from Claude Code, Codex or itself.
 - [Safety model](docs/safety.md): what ToolLoom protects against and what it
   deliberately doesn't.
 

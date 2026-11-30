@@ -35,8 +35,9 @@ Workspace tools. Paths are relative to the workspace root unless absolute.
     returns a failed result with the output so far.
   * bg("npm run dev", name="web") starts a long-running process; .tail(), .wait_for("ready"),
     .stop(); jobs() lists them. Use it for servers/watchers instead of blocking sh().
-  * mcp.<server>.<tool>(**kwargs) calls any MCP tool listed under "Code Mode APIs";
-    chain several calls in one cell and print only what you need.
+  * mcp.<server>.<tool>(...) calls any MCP tool listed under "Code Mode APIs" (args by
+    position in signature order, or by name); chain several calls in one cell and print
+    only what you need.
   * skills() lists skills; skill("name") gives .instructions, .files(), .read(path),
     .run("scripts/x.py", *args) and .load("lib.py") to import a skill's Python.
   * show(x) shows you images with the cell's output: a file path, bytes, a PIL image,

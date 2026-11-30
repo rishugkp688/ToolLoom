@@ -94,8 +94,19 @@ class _Server:
             )
         server, tool, *rest = target
         renames = rest[0] if rest else {}  # e.g. max_results -> "max-results"
+        params = rest[1] if len(rest) > 1 else []  # signature order, for positional args
+        label = f"mcp.{self._py_name}.{name}()"
 
-        def invoke(**kwargs):
+        def invoke(*args, **kwargs):
+            if len(args) > len(params):
+                raise TypeError(
+                    f"{label} takes {len(params)} positional argument(s) but {len(args)} "
+                    f"were given; parameters in order: {params}. Pass extras by name."
+                )
+            for key, value in zip(params, args, strict=False):
+                if key in kwargs:
+                    raise TypeError(f"{label} got multiple values for argument {key!r}")
+                kwargs[key] = value
             return _call_tool(server, tool, {renames.get(k, k): v for k, v in kwargs.items()})
 
         invoke.__name__ = name
@@ -109,7 +120,9 @@ class _Server:
 
 
 class _MCP:
-    """``mcp.<server>.<tool>(**args)`` calls an MCP tool and returns its result."""
+    """``mcp.<server>.<tool>(...)`` calls an MCP tool and returns its result.
+
+    Arguments go by position (in the documented signature order) or by name."""
 
     def __getattr__(self, name):
         if name.startswith("_"):

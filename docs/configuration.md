@@ -10,10 +10,13 @@ Settings are layered, and each layer overrides the one before it:
 3. `<workspace>/.toolloom/config.json`,
 4. environment variables, including those loaded from `.env`.
 
-`.env` files are read from the workspace, the current folder and the ToolLoom data
-folder, in that order. Set `TOOLLOOM_HOME` in the shell, workspace or current
-folder to select the data folder before its `.env` and `config.json` are read.
-A variable that is already set keeps its value.
+`.env` files are read from the workspace, the current folder, the ToolLoom data
+folder and, last, the ToolLoom checkout (the folder with `.env.example`), in that
+order. The checkout's `.env` lets an MCP client that starts
+`uv run --project <checkout> toolloom agent-server` in its own folder find your key.
+Set `TOOLLOOM_HOME` in the shell, workspace or current folder to select the data
+folder before its `.env` and `config.json` are read. A variable that is already set
+keeps its value, so an earlier file, or the shell, wins.
 
 ## config.json
 
@@ -120,8 +123,10 @@ provider's own format, and a model that can't take them returns an error.
 The context window is taken from `context_windows` (or `MODEL_CONTEXT_WINDOW` for
 the default model) when set, otherwise from the provider's model list when it
 reports one, otherwise it defaults to 128,000 tokens. Streaming requests retry
-HTTP 408, 429, 500, 502, 503, 504 and 529 up to three times. A numeric
-`Retry-After` sets the delay in seconds, capped at 30 seconds.
+HTTP 408, 429, 500, 502, 503, 504 and 529 up to three times, and so do failed
+connections. A numeric `Retry-After` sets the delay in seconds, capped at 30 seconds.
+If the error persists, it is reported as retryable. Other errors, such as a 401, are
+reported at once.
 
 ## MCP servers
 

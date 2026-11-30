@@ -48,7 +48,10 @@ If the backend speaks the OpenAI or Anthropic format, no code is needed: add a
 6. Implement `list_models()` returning `ModelInfo` entries; include
    `context_window` when the API reports it.
 7. Raise `ProviderError` for failures, with `status` set for HTTP errors, so
-   context-overflow detection and retries work.
+   context-overflow detection, retries and the error's `code` (`auth`, `rate_limit`,
+   `server`…) work. For an error with no HTTP status, such as one sent inside the
+   event stream or a stream that ends early, pass `code=` and `retryable=` yourself,
+   as `llm/anthropic.py` does. Callers see these on the `error` event.
 8. Register the class in `PROVIDER_TYPES` in `llm/gateway.py`. Its key is the
    `type` used in `config.json`.
 
@@ -127,19 +130,64 @@ the token-heavy work: reading code, running tests and scans, iterating. Only a s
 report comes back to the caller. It has three tools:
 
 - `delegate(task, session_id?, workspace_dir?, model_id?, max_steps?, effort?)` runs the
-  task and returns the agent's final report followed by `session_id`, status (completed,
-  step limit, failed), step and token counts, and the files it wrote or edited. Pass
-  `session_id` back to continue the same session; its history and kernel state are
-  kept (the 8 most recently used sessions stay warm). Without `workspace_dir` the
-  subagent works in the calling ToolLoom session's folder, or for other clients in
-  the server's folder; a relative `workspace_dir` is resolved against that folder.
+  task and returns its outcome: the agent's final report, then `session_id`, the
+  status, step and token counts, the files it created, modified or deleted, and the
+  Python runs it made (each with its `call_id`, so `transcript` can show that check's
+  real output). Pass `session_id` back to continue the same session; its history and
+  kernel state are kept (the 8 most recently used sessions stay warm). Without
+  `workspace_dir` the subagent works in the calling ToolLoom session's folder, or for
+  other clients in the server's folder; a relative `workspace_dir` is resolved
+  against that folder.
 - `delegate_parallel(tasks, workspace_dirs?, model_id?, max_steps?, effort?)` runs independent
-  tasks at once, each in a fresh session, and returns a list of reports in task
-  order (a Python list in Code Mode, one text block per report for other clients).
+  tasks at once, each in a fresh session, and returns one outcome per task in task
+  order (a Python list in Code Mode, one text block per task for other clients).
 - `transcript(session_id, tail?, call_id?)` shows what a session did, with short
   previews of tool results. Pass `call_id` for the recorded text of its latest
   matching result. For large results this includes the path to the full output in
   the subagent's workspace.
+
+**The outcome.** Every delegation returns the report as text and the same outcome as
+structured content, so a caller never has to parse prose. In Code Mode it's a dict.
+
+```json
+{"status": "completed", "stop_reason": "end_turn", "session_id": "20261130-123235-b8873f",
+ "report": "Created calc.py … output was 5.", "error": null,
+ "files_changed": ["calc.py"], "files_deleted": [],
+ "commands": [{"call_id": "call_9c9d…", "summary": "print(sh(\"python -c '…'\").out)", "ok": true}],
+ "work": {"steps": 2, "tool_calls": 2, "tool_errors": 0, "input_tokens": 5450, "output_tokens": 260}}
+```
+
+- `status` is `completed`, `stopped` (the step limit, or another `stop_reason` such as
+  `refusal`) or `failed`.
+- `files_changed` and `files_deleted` compare the workspace before and after the run,
+  so files changed from `python`, `sh()` or a script count, not only `write`/`edit`.
+  Paths are relative to the workspace. The scan skips `.git`, `.toolloom`,
+  `node_modules`, virtualenvs and caches, and stops comparing in a folder with more than
+  20,000 files (then only `write`/`edit` calls are listed). Parallel delegations
+  sharing a folder see each other's changes.
+- `commands` lists the last 20 Python runs.
+
+**Failures.** A failed delegation is an MCP error result (`isError: true`), and in Code
+Mode it raises `ToolError` with the text report. Its `error` always has the same keys:
+
+```json
+{"stage": "model_call", "provider": "commandcode", "model": "deepseek/deepseek-v4-flash",
+ "code": "auth", "http_status": 401, "retryable": false,
+ "message": "commandcode HTTP 401: …",
+ "hint": "commandcode rejected the credentials (COMMANDCODE_API_KEY is not set in the agent server's environment). Set COMMANDCODE_API_KEY … and restart the agent server …"}
+```
+
+- `stage` is `model_call` (the provider refused or failed), `agent` (an unexpected
+  failure inside ToolLoom, `code: internal`) or `start` (`delegate_parallel` only: a
+  task that couldn't start, `code: invalid_request`).
+- For model calls, `code` is one of `auth`, `rate_limit`, `not_found`, `context_overflow`,
+  `server`, `connection`, `bad_request` or `provider`.
+- `retryable` says whether the same call can succeed later, and `hint` says what to fix
+  first. A 401 or 403 is never retryable: fix the key, then restart the server.
+- `delegate` itself rejects a bad request (unknown `session_id`, missing
+  `workspace_dir`, bad `effort`, depth limit) before any work starts.
+- `delegate_parallel` fails as a whole only for a bad request; otherwise check each
+  task's `status`.
 
 `effort` (`low` … `max`, or `default` for the provider's) sets the reasoning effort
 and stays with the session for later turns; `low` keeps simple delegations cheap and
@@ -157,6 +205,14 @@ claude mcp add toolloom -- uv run --project /path/to/ToolLoom toolloom agent-ser
 Delegations can run for minutes, so raise the client's MCP tool timeout if it cuts
 calls off (in Claude Code, the `MCP_TOOL_TIMEOUT` environment variable, in ms).
 
+**The API key.** A client starts the server in its own project folder, so the
+server reads `.env` from that folder, from `~/.toolloom/.env` and, last, from the
+ToolLoom checkout given to `--project`. The `.env` you made in the
+[quick start](../README.md#quick-start) works from anywhere. You can also pass the key
+in the client's config (`env = { COMMANDCODE_API_KEY = "…" }` for Codex, `-e KEY=…` for
+`claude mcp add`). If the key is missing or wrong, `delegate` fails with
+`code: auth` and a hint naming the variable.
+
 **Codex** (`~/.codex/config.toml`):
 
 ```toml
@@ -173,7 +229,9 @@ subagents through Code Mode, as `mcp.toolloom.delegate(...)`:
 {"mcpServers": {"toolloom": {"command": "toolloom", "args": ["agent-server"], "timeout": 0}}}
 ```
 
-`"timeout": 0` turns off ToolLoom's default 300 s limit for one call. Stopping the
+`"timeout": 0` turns off ToolLoom's default 300 s limit for one call. The `python`
+cell that calls `delegate` has its own limit (120 s by default), so the agent passes a
+longer one, such as `timeout=1800`. The server's instructions tell it to. Stopping the
 parent's turn cancels a running `delegate`: the subagent's turn stops and its
 transcript records the interrupted call. One server is shared by every session, and
 each call carries the calling session's folder (see

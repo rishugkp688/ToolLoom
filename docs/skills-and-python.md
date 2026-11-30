@@ -27,7 +27,7 @@ These names are always available:
 | `skill(name)` | One skill, as a `Skill` object (see below) |
 | `save_skill(name, description, instructions, files=None, scope="global")` | Create or update a skill |
 | `show(*items)` | Show images to the model along with the cell's output |
-| `mcp.<server>.<tool>(**kwargs)` | Call a tool on an external MCP server (Code Mode) |
+| `mcp.<server>.<tool>(...)` | Call a tool on an external MCP server (Code Mode); arguments by position (signature order) or by name |
 | `ToolError` | Raised when an MCP call fails |
 | `ROOT` | The workspace folder |
 
@@ -92,7 +92,7 @@ else. Using one looks like this:
 ```python
 s = skill("release-notes")
 print(s.instructions)              # the SKILL.md body, without the header
-s.files()                          # ['SKILL.md', 'scripts/changes.py', 'template.md']
+s.files()                          # ['SKILL.md', 'template.md', 'scripts/changes.py']
 template = s.read("template.md")   # any file in the skill
 r = s.run("scripts/changes.py", "--since", "v1.2")   # prints and returns the output
 r.code, r.out
