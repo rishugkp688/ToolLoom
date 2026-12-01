@@ -18,6 +18,7 @@ Example config.json:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from dataclasses import dataclass, field
@@ -39,6 +40,16 @@ DEFAULT_PROVIDERS: dict[str, dict[str, Any]] = {
     },
     "ollama": {"type": "openai", "base_url": "http://localhost:11434/v1"},
 }
+# Amazon Bedrock, when boto3 is installed (pip install 'toolloom[bedrock]'). It uses the
+# standard AWS credential chain and AWS_REGION; "region"/"profile" override them.
+if importlib.util.find_spec("boto3") is not None:
+    DEFAULT_PROVIDERS["bedrock"] = {
+        "type": "bedrock",
+        # used when the backend is picked without a model (-b bedrock). A US
+        # cross-region inference profile; elsewhere use eu./apac./global. ids
+        # (TOOLLOOM_BEDROCK_MODEL or "default_model" in config.json).
+        "default_model": "us.anthropic.claude-opus-5-5",
+    }
 
 
 @dataclass
@@ -57,10 +68,59 @@ class Config:
     system_prompt_extra: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
+    # Extra Host names the web UI accepts (e.g. a LAN name). Global config/env only.
+    allowed_hosts: list[str] = field(default_factory=list)
+    # What the config files chose, so a backend picked later (-b) can redo the choice:
+    # "default_provider" and "model" from config.json (None: not set there).
+    file_provider: str = field(default="commandcode", repr=False)
+    file_model: str | None = field(default=None, repr=False)
 
     @property
     def sessions_dir(self) -> Path:
         return self.home / "sessions"
+
+
+BUILTIN_MODEL = Config.model  # the built-in default model (Command Code's)
+
+
+def use_backend_default(cfg: Config) -> None:
+    """Switch the default model to the default backend's own default_model, if it has
+    one (another backend's model id would not exist there)."""
+    spec = cfg.providers.get(cfg.default_provider)
+    if isinstance(spec, dict) and spec.get("default_model"):
+        cfg.model = str(spec["default_model"])
+
+
+def select_backend(cfg: Config, backend: str | None = None) -> None:
+    """Make `backend` (when given) the default backend and pick the default model by
+    one rule (shared by TOOLLOOM_PROVIDER and -b):
+
+    1. an explicit model wins: TOOLLOOM_MODEL, or COMMANDCODE_MODEL when the backend
+       is commandcode (a -m model is applied by the caller);
+    2. a backend other than config.json's: that backend's own default_model, if any;
+    3. config.json's backend: config.json's "model", else the backend's default_model.
+    """
+    if backend:
+        cfg.default_provider = backend
+    env = os.environ
+    explicit = env.get("TOOLLOOM_MODEL") or (
+        env.get("COMMANDCODE_MODEL") if cfg.default_provider == "commandcode" else None
+    )
+    spec = cfg.providers.get(cfg.default_provider)
+    own = spec.get("default_model") if isinstance(spec, dict) else None
+    if not own and cfg.default_provider == "commandcode":
+        own = BUILTIN_MODEL  # the built-in default model is Command Code's
+    own = str(own) if own else None
+    if explicit:
+        cfg.model = explicit
+    elif cfg.default_provider != cfg.file_provider:
+        cfg.model = own or cfg.file_model or BUILTIN_MODEL
+    else:
+        cfg.model = cfg.file_model or own or BUILTIN_MODEL
+    if env.get("MODEL_CONTEXT_WINDOW"):
+        # Reinsert last so the env override also wins over a provider-qualified alias.
+        cfg.context_windows.pop(cfg.model, None)
+        cfg.context_windows[cfg.model] = int(env["MODEL_CONTEXT_WINDOW"])
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -131,12 +191,24 @@ def load_config(workspace: Path | None = None) -> Config:
     cc = cfg.providers.setdefault("commandcode", dict(DEFAULT_PROVIDERS["commandcode"]))
     if env.get("COMMANDCODE_BASE_URL"):
         cc["base_url"] = env["COMMANDCODE_BASE_URL"]
-    cfg.model = env.get("TOOLLOOM_MODEL") or env.get("COMMANDCODE_MODEL") or cfg.model
-    cfg.default_provider = env.get("TOOLLOOM_PROVIDER", cfg.default_provider)
+    bedrock = cfg.providers.get("bedrock")
+    if isinstance(bedrock, dict):
+        if env.get("TOOLLOOM_BEDROCK_REGION"):
+            bedrock["region"] = env["TOOLLOOM_BEDROCK_REGION"]
+        if env.get("TOOLLOOM_BEDROCK_PROFILE"):
+            bedrock["profile"] = env["TOOLLOOM_BEDROCK_PROFILE"]
+        if env.get("TOOLLOOM_BEDROCK_MODEL"):
+            bedrock["default_model"] = env["TOOLLOOM_BEDROCK_MODEL"]
+    cfg.file_provider = cfg.default_provider
+    cfg.file_model = str(merged["model"]) if merged.get("model") else None
+    select_backend(cfg, env.get("TOOLLOOM_PROVIDER"))
     cfg.host = env.get("TOOLLOOM_HOST", cfg.host)
     cfg.port = int(env.get("TOOLLOOM_PORT", cfg.port))
-    if env.get("MODEL_CONTEXT_WINDOW"):
-        # Reinsert last so the env override also wins over a provider-qualified alias.
-        cfg.context_windows.pop(cfg.model, None)
-        cfg.context_windows[cfg.model] = int(env["MODEL_CONTEXT_WINDOW"])
+    # Not from a project config: a cloned repo must not widen the Host check.
+    hosts = global_config.get("allowed_hosts") or []
+    if isinstance(hosts, str):
+        hosts = [hosts]
+    hosts = [str(h) for h in hosts]
+    hosts += [h.strip() for h in env.get("TOOLLOOM_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    cfg.allowed_hosts = hosts
     return cfg

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -17,7 +18,7 @@ from toolloom.tools.builtin import create_server
 from toolloom.tools.hub import ServerSpec
 from toolloom.tools.kernel import Kernel
 
-from .conftest import collect
+from .conftest import collect, gone, read_pid, sleep_cmd
 from .test_tools import make_hub
 
 
@@ -102,8 +103,8 @@ async def test_code_mode_maps_python_argument_names_back(workspace):
 async def test_interrupting_a_cell_keeps_background_jobs_running(workspace):
     k = Kernel(workspace)
     try:
-        await k.execute("job = bg('sleep 30', name='server')")
-        task = asyncio.create_task(k.execute("sh('sleep 30')"))
+        await k.execute(f"job = bg({sleep_cmd(30)!r}, name='server')")
+        task = asyncio.create_task(k.execute(f"sh({sleep_cmd(30)!r})"))
         await asyncio.sleep(1.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -158,7 +159,7 @@ def test_standalone_server_uses_toolloom_home(tmp_path, monkeypatch):
     monkeypatch.setenv("TOOLLOOM_HOME", str(home))
     kernel = create_server(tmp_path).kernel
     assert str(home / "tools") in kernel.extra_paths
-    assert str(home / "skills") in kernel.env["TOOLLOOM_SKILL_DIRS"]
+    assert str(home / "skills") in json.loads(kernel.env["TOOLLOOM_SKILL_DIRS"])
     assert kernel.env["TOOLLOOM_HOME"] == str(home)
 
 
@@ -201,35 +202,28 @@ async def test_closing_the_run_mid_reply_keeps_the_partial_text(make_runtime, wo
 async def test_bg_stop_ends_everything_the_command_started(workspace):
     k = Kernel(workspace)
     try:
-        # A compound command keeps the shell as the parent of `sleep`; stopping only
-        # the shell would leave the sleep (a dev server, in real use) running.
-        out, err = await k.execute("j = bg('sleep 300; echo never', name='srv')\nj.pid")
+        # A compound command keeps the shell as the parent of the sleeper; stopping
+        # only the shell would leave it (a dev server, in real use) running.
+        pidfile = workspace / "sleeper.pid"
+        command = sleep_cmd(300, pidfile) + "&& echo never"
+        out, err = await k.execute(f"j = bg({command!r}, name='srv')\nj.pid")
         assert not err, out
-        pgid = int(out)
+        sleeper = await read_pid(pidfile)
         await k.execute("j.stop()")
-        assert await _group_gone(pgid)
+        assert await gone(sleeper)
     finally:
         await k.close()
 
 
 async def test_killing_the_kernel_also_ends_bg_jobs(workspace):
     k = Kernel(workspace)
-    out, err = await k.execute("bg('sleep 300; echo never', name='srv').pid")
+    pidfile = workspace / "sleeper.pid"
+    command = sleep_cmd(300, pidfile) + "&& echo never"
+    out, err = await k.execute(f"bg({command!r}, name='srv').pid")
     assert not err, out
+    sleeper = await read_pid(pidfile)
     await k.close()
-    assert await _group_gone(int(out))
-
-
-async def _group_gone(pgid: int, wait: float = 5.0) -> bool:
-    import os
-
-    for _ in range(int(wait / 0.1)):
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
-        await asyncio.sleep(0.1)
-    return False
+    assert await gone(sleeper)
 
 
 async def test_a_kernel_that_died_between_cells_is_reported_and_restarted(workspace):

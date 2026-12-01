@@ -24,7 +24,7 @@ def events_from(client, sid):
 
 def test_web_session_run_and_history(make_runtime, workspace):
     rt = make_runtime([call("write", "c1", path="out.txt", content="hi"), "wrote it"])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         info = client.post("/api/sessions", json={"workspace": str(workspace)}).json()
         sid = info["id"]
         assert client.post(f"/api/sessions/{sid}/messages", json={"text": "write"}).json() == {
@@ -49,7 +49,7 @@ def test_web_session_run_and_history(make_runtime, workspace):
 
 def test_web_refuses_cross_origin_and_non_json(make_runtime, workspace):
     rt = make_runtime([])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         r = client.post("/api/sessions", json={}, headers={"Origin": "https://evil.example"})
         assert r.status_code == 403
         r = client.post("/api/sessions", content="{}", headers={"Content-Type": "text/plain"})
@@ -64,9 +64,9 @@ def test_web_workspace_endpoints(make_runtime, workspace):
     import base64
 
     (workspace / "src").mkdir()
-    (workspace / "src" / "app.py").write_text("print('hi')\n")
+    (workspace / "src" / "app.py").write_bytes(b"print('hi')\n")
     rt = make_runtime([])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         entries = client.get(f"/api/sessions/{sid}/files").json()
         assert {"name": "src", "path": "src", "dir": True, "size": None} in entries
@@ -98,7 +98,7 @@ def test_web_mcp_server_management(make_runtime, workspace, tmp_path):
         "s.run('stdio')\n"
     )
     rt = make_runtime([], servers=[])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         res = client.post("/api/mcp", json={"name": "echo", "config": {
             "command": sys.executable, "args": [str(script)]}}).json()
@@ -165,7 +165,7 @@ def test_web_launch_flags_reach_server_defaults(tmp_path, workspace, monkeypatch
     monkeypatch.setenv("TOOLLOOM_PROVIDER", "ollama")
 
     def serve(app, **kwargs):
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://localhost") as client:
             config = client.get("/api/config").json()
             assert config["workspace"] == str(workspace)
             assert config["model"] == "ollama:test" and config["effort"] is None
@@ -181,7 +181,7 @@ def test_web_raw_files_cannot_script_the_ui_origin(make_runtime, workspace):
     (workspace / "logo.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg">'
                                         "<script>fetch('/api/sessions')</script></svg>")
     rt = make_runtime()
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         r = client.get(f"/api/sessions/{sid}/raw", params={"path": "logo.svg"})
         assert r.status_code == 200
@@ -245,7 +245,7 @@ def test_web_refuses_to_drive_a_session_running_elsewhere(make_runtime, workspac
     from toolloom.core.session import SessionStore
 
     rt = make_runtime(["hi"])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         client.post(f"/api/sessions/{sid}/messages", json={"text": "hello"})
         events_from(client, sid)
@@ -272,3 +272,45 @@ def test_a_dropped_session_lock_is_released(tmp_path):
     a.claim(sid)  # result discarded
     gc.collect()
     assert not b.busy(sid)
+
+
+def test_web_mcp_disable_toggle_keeps_config(make_runtime, workspace):
+    """The Settings toggle posts the stored config plus/minus `disabled`: a disabled
+    server is persisted but not started, and re-enabling keeps every other key."""
+    rt = make_runtime([], servers=[])
+    cfg = {"url": "https://example.invalid/mcp", "transport": "sse", "timeout": 12,
+           "mode": "direct", "prefix": False}
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
+        sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
+        res = client.post("/api/mcp", json={"name": "remote", "config": {**cfg, "disabled": True}}).json()
+        assert res["disabled"] and not res["connected"] and res["error"] is None
+        saved = json.loads((rt.config.home / "config.json").read_text())["mcpServers"]
+        assert saved == {"remote": {**cfg, "disabled": True}}
+        servers = client.get(f"/api/sessions/{sid}").json()["servers"]
+        assert not any(s["name"] == "remote" for s in servers)
+
+        listed = client.get("/api/mcp").json()[0]
+        enabled = {k: v for k, v in listed["config"].items() if k != "disabled"}
+        res = client.post("/api/mcp", json={"name": "remote", "config": enabled}).json()
+        assert not res["disabled"] and res["error"]  # tried to connect (and failed: .invalid)
+        saved = json.loads((rt.config.home / "config.json").read_text())["mcpServers"]
+        assert saved == {"remote": cfg}
+
+
+def test_web_models_refresh_refetches(make_runtime):
+    rt = make_runtime([])
+    calls = []
+    original = rt.fake.list_models
+
+    async def counting():
+        calls.append(1)
+        return await original()
+
+    rt.fake.list_models = counting
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
+        first = client.get("/api/models").json()
+        client.get("/api/models")
+        assert len(calls) == 1  # cached for the process
+        assert client.get("/api/models", params={"refresh": "true"}).json() == first
+        assert len(calls) == 2
+        assert set(first[0]) >= {"id", "provider", "label", "context_window"}

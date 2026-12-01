@@ -34,6 +34,7 @@ flowchart TB
         OA["openai.py"]
         AN["anthropic.py"]
         CC["commandcode.py"]
+        BR["bedrock.py"]
     end
     CLI --> RT
     WEB --> RT
@@ -51,6 +52,7 @@ flowchart TB
     GW --> OA
     GW --> AN
     GW --> CC
+    GW --> BR
     CC --> OA
     CC --> AN
 ```
@@ -63,8 +65,10 @@ flowchart TB
 | `interfaces/` | `core.Runtime` and the event stream | wire formats |
 
 Provider JSON shapes appear only in the adapters: `llm/openai.py`,
-`llm/anthropic.py` and `llm/commandcode.py`, which routes each Command Code model to
-one of the other two. Everything above the gateway speaks the neutral types in
+`llm/anthropic.py`, `llm/commandcode.py`, which routes each Command Code model to
+one of those two, and `llm/bedrock.py`, which sends Claude models the Anthropic
+Messages body over `InvokeModelWithResponseStream` and every other model
+`ConverseStream`. Everything above the gateway speaks the neutral types in
 `llm/types.py`: `Message`, `Image`, `ToolCall`, `ToolSpec`, `Usage`, `ModelCaps`
 (what a model accepts, such as its reasoning-effort levels) and the stream events
 `TextDelta`, `ReasoningDelta`, `ToolCallDelta` and `Completion`. User and tool
@@ -120,8 +124,13 @@ Details worth knowing:
   `notifications/cancelled` for that request. The server cancels the handler: the
   `python` tool interrupts its cell, and an `agent-server` stops the subagent's turn.
   Without it the cell would keep running and the next `python` call would wait for it.
-- **Steering.** `Agent.steer(text)` queues a user message. It's delivered at the
-  start of the next step, never in the middle of tool calls.
+- **Steering.** `Agent.steer(text)` queues a user message and returns `True`. It's
+  delivered at the start of the next step, never in the middle of tool calls. It
+  returns `False` (nothing queued) when no turn is running or the turn is past its
+  last steering check (finishing, waiting for its title, failed, or writing the
+  step-limit report); the caller then starts a new turn with the text. Steering
+  accepted before an error or the step limit is still recorded, and steering left by
+  a stopped turn is recorded before the next user message.
 - **Output limit.** If a reply is cut off by the output token limit, the agent asks
   the model to continue, up to `auto_continue` times (default 2).
 - **Step limit.** After `max_steps` model calls, the agent makes one more call that
@@ -197,11 +206,13 @@ change what the model sees, while the full history stays in the file. A sidecar
 
 Several processes can share the store. For example, the web UI can show a session that
 a subagent server started by Codex is running. The process running a turn holds an
-exclusive lock on `<id>.lock`, and the OS releases it if that process dies (`flock`, so
-POSIX only: on Windows there is no cross-process lock). Any other
-process opens the session read-only: it skips the crash repair (which would close
-the running tool call with a fake result), it refuses to run or steer the session, and
-it reloads its copy once the file has grown. The web UI polls such a session
+exclusive lock on `<id>.lock`, and the OS releases it if that process dies (`flock` on
+POSIX, an `msvcrt` byte-range lock on Windows). Only the lock holder repairs a
+transcript after a crash (closing unanswered tool calls with an interrupted result),
+at the start of each turn or compaction; opening or refreshing a session never writes
+it. Taking the lock retries for about 200 ms before reporting the session busy. Any
+other process opens the session read-only: it refuses to run, steer or delete the
+session (`SessionBusy`), and it reloads its copy once the file has grown. The web UI polls such a session
 until the run ends.
 
 ## Context management
@@ -304,12 +315,16 @@ at a per-cell capture file, so `print` and subprocess output are both captured.
   so saved helper modules are importable.
 - `sh()` and `bg()` run each command in its own process group, so a timeout, an
   interrupt or `.stop()` ends everything the command started, not just the shell.
-  While a command runs it leaves a marker naming the group in the kernel's temporary
-  folder, so the host can kill that group too when it kills the kernel.
+  On POSIX, while a command runs it leaves a marker naming the group in the kernel's
+  temporary folder, so the host can kill that group too when it kills the kernel
+  (markers of finished jobs are dropped). On Windows `taskkill /T` on the kernel
+  ends its process tree, so no markers are kept.
 - A cell timeout kills the kernel and everything it started (its state is lost and the
-  result says so). Interrupting a turn sends SIGINT to the kernel process only, so
+  result says so). Interrupting a turn sends SIGINT (Ctrl-Break on Windows) to the kernel process only, so
   its state and any `bg()` jobs survive, and kills the kernel only if the cell
-  doesn't stop within a few seconds. The kernel holds its lock until the interrupt
+  doesn't stop within a few seconds. An interrupt during an `mcp.<server>.<tool>()`
+  call answers the pending call with an `interrupted` error, so the kernel survives;
+  an interrupt that arrives between cells is ignored. The kernel holds its lock until the interrupt
   has finished, so the next cell never shares the pipe with a cell that is still
   unwinding.
 
@@ -320,11 +335,13 @@ a background task that records events in a per-session buffer, and
 `GET /api/sessions/{id}/stream?after=N` replays and follows that buffer as SSE. That
 is why a run keeps going when you close the tab, and why reconnecting picks up where
 you left off. Posting a message while a run is active steers it instead of starting
-a new one. A session that another process is running, such as a subagent server
+a new one; if the run is already ending, the message becomes the next turn. A
+finished run's buffer is dropped a minute after nobody is attached. A session that another process is running, such as a subagent server
 started by Codex, has no buffer here. The UI shows it as running, re-reads it every
-two seconds until the run ends, and gets a 409 if it tries to send, steer or change
+two seconds until the run ends, and gets a 409 if it tries to send, steer, delete or change
 it (see [Runtime and sessions](#runtime-and-sessions)). The frontend in `static/` is plain ES modules with no
-build step.
+build step. `/api/models` returns `backend:model` ids, and the UI stores model
+preferences in that form.
 
 ## Tests
 

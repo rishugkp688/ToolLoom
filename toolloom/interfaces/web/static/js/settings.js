@@ -43,6 +43,14 @@ function toggle(value, onChange) {
   return el;
 }
 
+function defaultModelPill(app) {
+  const label = h("span", { text: app.defaultModel() });  // text, never HTML: ids are free-form
+  const btn = h("button.model-pill.lg", {
+    onclick: () => app.pickModel(btn, (id) => { prefs.set("defaultModel", id); label.textContent = id; }, app.defaultModel()),
+  }, ico("cpu", 14), label);
+  return btn;
+}
+
 function general(pane, app) {
   pane.append(
     h("h3", { text: "General" }),
@@ -57,7 +65,7 @@ function general(pane, app) {
       }
       prefs.set("notify", v);
     })),
-    row("Default model", "Used for new sessions.", h("button.model-pill.lg", { html: icon("cpu", 14) + `<span>${app.defaultModel()}</span>`, onclick: (e) => app.pickModel(e.currentTarget, (id) => { prefs.set("defaultModel", id); e.target.closest("button").querySelector("span").textContent = id; }, app.defaultModel()) })),
+    row("Default model", "Used for new sessions.", defaultModelPill(app)),
     h("div.set-foot", { text: `Data lives in ${app.config.home} — sessions are plain JSONL transcripts.` }),
   );
 }
@@ -90,7 +98,12 @@ async function mcp(pane, app) {
       h("span.badge", { class: s.mode === "code" ? "badge-accent" : "", text: s.mode === "code" ? "Code Mode" : "Direct" }),
       s.disabled ? h("span.badge", { text: "disabled" }) : null,
       h("span.ptab-fill"),
-      h("button.icon-btn", { title: "Reconnect", html: icon("refresh", 14), onclick: async () => { await act(() => post(`/api/mcp/${s.name}/reconnect`), "Reconnected"); } }),
+      h("button.switch", { class: s.disabled ? "" : "on", role: "switch", title: s.disabled ? "Enable" : "Disable", onclick: async () => {
+        const config = { ...s.config };
+        if (s.disabled) delete config.disabled; else config.disabled = true;
+        await act(() => post("/api/mcp", { name: s.name, config }), s.disabled ? `${s.name} enabled` : `${s.name} disabled`);
+      } }, h("i")),
+      s.disabled ? null : h("button.icon-btn", { title: "Reconnect", html: icon("refresh", 14), onclick: async () => { await act(() => post(`/api/mcp/${s.name}/reconnect`), "Reconnected"); } }),
       h("button.icon-btn", { title: "Edit", html: icon("pencil", 14), onclick: () => showForm(s) }),
       h("button.icon-btn", { title: "Remove", html: icon("trash", 14), onclick: async () => {
         if (await confirmDialog({ title: `Remove ${s.name}?`, message: "The server is disconnected from all sessions and removed from config.json.", confirm: "Remove", danger: true })) {
@@ -108,44 +121,66 @@ async function mcp(pane, app) {
 
   const showForm = (existing) => {
     const cfg = existing ? existing.config : {};
-    let transport = cfg.url ? "http" : "stdio";
+    const declared = String(cfg.transport || cfg.type || "").toLowerCase();
+    let transport = !cfg.url ? "stdio" : declared === "sse" || /\/sse\/?$/.test(cfg.url) ? "sse" : "http";
     const name = h("input.input", { placeholder: "github", value: existing ? existing.name : "", disabled: !!existing || undefined });
     const command = h("input.input.mono", { placeholder: "npx", value: cfg.command || "" });
     const args = h("input.input.mono", { placeholder: "-y @modelcontextprotocol/server-github", value: (cfg.args || []).map(quote).join(" ") });
     const env = h("textarea.input.mono", { rows: 3, placeholder: "GITHUB_TOKEN=ghp_…" });
     env.value = Object.entries(cfg.env || {}).map(([k, v]) => `${k}=${v}`).join("\n");
+    const cwd = h("input.input.mono", { placeholder: "(the session's workspace)", value: cfg.cwd || "" });
     const url = h("input.input.mono", { placeholder: "https://example.com/mcp", value: cfg.url || "" });
     const headers = h("textarea.input.mono", { rows: 2, placeholder: "Authorization: Bearer …" });
     headers.value = Object.entries(cfg.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+    const timeout = h("input.input.mono", { type: "number", min: "0", step: "any", placeholder: "300", value: cfg.timeout ?? "" });
     let mode = cfg.mode || "code";
-    const stdioFields = h("div.form-grid", field("Command", command), field("Arguments", args), field("Environment (KEY=value per line)", env));
+    let prefix = cfg.prefix !== false;
+    let enabled = !cfg.disabled;
+    const stdioFields = h("div.form-grid", field("Command", command), field("Arguments", args), field("Environment (KEY=value per line)", env), field("Working directory", cwd));
     const httpFields = h("div.form-grid", field("URL", url), field("Headers (Name: value per line)", headers));
-    const swap = () => { stdioFields.hidden = transport !== "stdio"; httpFields.hidden = transport !== "http"; };
+    const prefixRow = row("Prefix tool names", "Direct tools are named <server>__<tool> so they can't clash with other servers.", toggle(prefix, (v) => { prefix = v; }));
+    const swap = () => { stdioFields.hidden = transport !== "stdio"; httpFields.hidden = transport === "stdio"; prefixRow.hidden = mode !== "direct"; };
     const form = h("div.srv-form",
       h("div.form-grid.two", field("Name", name),
-        field("Transport", seg([["stdio", "Local command (stdio)"], ["http", "Remote URL (HTTP/SSE)"]], transport, (v) => { transport = v; swap(); }))),
+        field("Transport", seg([["stdio", "Local command (stdio)"], ["http", "Remote (HTTP)"], ["sse", "Remote (SSE)"]], transport, (v) => { transport = v; swap(); }))),
       stdioFields, httpFields,
-      field("Exposure", seg([["code", "Code Mode — Python functions (recommended)"], ["direct", "Direct — model tools"]], mode, (v) => { mode = v; })),
+      field("Exposure", seg([["code", "Code Mode — Python functions (recommended)"], ["direct", "Direct — model tools"]], mode, (v) => { mode = v; swap(); })),
+      prefixRow,
+      h("div.form-grid.two", field("Timeout per call (seconds, 0 = none)", timeout),
+        row("Enabled", "A disabled server stays in config.json but isn't started.", toggle(enabled, (v) => { enabled = v; }))),
       h("div.row-gap.end",
         h("button.btn", { text: "Cancel", onclick: () => formHost.replaceChildren() }),
         h("button.btn.btn-primary", { text: existing ? "Save & reconnect" : "Add & connect", onclick: async (e) => {
           const n = (existing ? existing.name : name.value).trim();
-          const config = { mode };
+          // Start from the stored config so keys the form doesn't show survive an edit.
+          const config = { ...cfg };
+          for (const k of ["command", "args", "env", "cwd", "url", "headers", "transport", "type", "mode", "prefix", "timeout", "disabled"]) delete config[k];
+          config.mode = mode;
           if (transport === "stdio") {
             config.command = command.value.trim();
             config.args = splitArgs(args.value);
             const envObj = parsePairs(env.value, "=");
             if (Object.keys(envObj).length) config.env = envObj;
+            if (cwd.value.trim()) config.cwd = cwd.value.trim();
           } else {
             config.url = url.value.trim();
+            if (transport === "sse") config.transport = "sse";
+            else if (/\/sse\/?$/.test(config.url)) config.transport = "http";  // don't let the URL imply SSE
             const hdr = parsePairs(headers.value, ":");
             if (Object.keys(hdr).length) config.headers = hdr;
           }
+          if (mode === "direct" && !prefix) config.prefix = false;
+          if (timeout.value.trim() !== "") {
+            const t = Number(timeout.value);
+            if (!Number.isFinite(t) || t < 0) { toast("Timeout must be a number of seconds ≥ 0", "error"); return; }
+            config.timeout = t;
+          }
+          if (!enabled) config.disabled = true;
           e.target.disabled = true;
-          e.target.textContent = "Connecting…";
+          e.target.textContent = enabled ? "Connecting…" : "Saving…";
           try {
             const res = await post("/api/mcp", { name: n, config });
-            toast(res.error ? `Saved, but connection failed: ${res.error}` : `${n} connected · ${res.tools.length} tools`, res.error ? "warn" : "info", 5000);
+            toast(!enabled ? `${n} saved (disabled)` : res.error ? `Saved, but connection failed: ${res.error}` : `${n} connected · ${res.tools.length} tools`, res.error && enabled ? "warn" : "info", 5000);
             formHost.replaceChildren();
             await refresh();
             await app.reloadSession();
@@ -224,7 +259,7 @@ async function tools(pane, app) {
         ["import <module>", "Helpers saved in .toolloom/tools/ or ~/.toolloom/tools/"],
       ].map(([n, d]) => h("div.tl-item", h("code", { text: n }), h("span", { text: d })))));
     const ext = h("div.set-block", h("div.set-title-row", h("h4", { text: "External MCP servers" }),
-      h("button.btn.btn-sm", { onclick: () => app.openSettings("mcp") }, ico("plug", 13), "Manage")),
+      h("button.btn.btn-sm.btn-xs", { onclick: () => app.openSettings("mcp") }, ico("plug", 12), "Manage")),
       t.servers.length ? h("div.tool-list", t.servers.map((srv) => h("div.tl-item",
         h("code", { text: `${srv.name} · ${srv.mode === "code" ? "Code Mode" : "direct"} · ${srv.tools.length} tools` }),
         h("span", { text: srv.error || srv.tools.map((x) => x.name).join(", ") }))))

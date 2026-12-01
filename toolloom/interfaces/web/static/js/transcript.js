@@ -47,6 +47,7 @@ export class TurnView {
     this.outTokens = 0;
     this.lastCtx = null;
     this.model = null;
+    this.provider = null; // the backend that answered
     this.texts = [];
     this.el = h("div.turn", { class: live ? "live" : "" },
       this.body = h("div.turn-body"));
@@ -155,6 +156,7 @@ export class TurnView {
       this.lastCtx = (m.usage.input_tokens || 0) + (m.usage.cache_read_tokens || 0) + (m.usage.cache_write_tokens || 0);
     }
     if (m.model) this.model = m.model;
+    if (m.provider) this.provider = m.provider;
     if (m.stop_reason === "interrupted") this.notice("Interrupted", "warn");
     this.seg = null;
     this.beginStep();
@@ -215,7 +217,7 @@ export class TurnView {
     const nTools = Object.keys(this.cards).length;
     if (nTools) parts.push(`${nTools} tool call${nTools > 1 ? "s" : ""}`);
     if (this.outTokens) parts.push(`${fmtTokens(this.outTokens)} tokens out`);
-    if (this.model) parts.push(this.model);
+    if (this.model) parts.push(this.provider ? `${this.model} · via ${this.provider}` : this.model);
     const final = this.texts[this.texts.length - 1] || "";
     this.footer = h("div.turn-foot",
       h("span.turn-meta", parts.map((text) => h("span", { text }))),

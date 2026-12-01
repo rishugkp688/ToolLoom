@@ -123,7 +123,7 @@ async def test_runtime_explicit_default_overrides_config_on_create_and_resume(ma
 
 def test_web_effort(make_runtime, workspace):
     rt = make_runtime(["ok"])
-    with TestClient(create_app(runtime=rt)) as web:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as web:
         cfg = web.get("/api/config").json()
         assert cfg["efforts"] == ["low", "medium", "high", "xhigh", "max"]
         info = web.post("/api/sessions", json={"workspace": str(workspace), "effort": "high"}).json()
@@ -231,8 +231,9 @@ async def test_anthropic_replays_every_thinking_block_unchanged():
         {"type": "redacted_thinking", "data": "opaque"},
         {"type": "thinking", "thinking": "", "signature": "s2"},
         {"type": "tool_use", "id": "tu1", "name": "read", "input": {"path": "a"}},
-        {"type": "thinking", "thinking": "unsigned"},  # no empty signature invented
+        # unsigned thinking is dropped: no empty signature invented, nothing rejected
     ]
+    assert msg.raw["anthropic"][-1] == {"type": "thinking", "thinking": "unsigned"}  # kept
 
 
 async def test_commandcode_routes_by_supported_endpoints():

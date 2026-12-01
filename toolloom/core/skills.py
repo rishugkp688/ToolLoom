@@ -39,7 +39,7 @@ def list_skills(workspace: Path, home: Path) -> list[dict[str, Any]]:
             meta = _frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
             name = meta.get("name") or skill_md.parent.name
             files = sorted(
-                str(p.relative_to(skill_md.parent)) for p in skill_md.parent.rglob("*")
+                p.relative_to(skill_md.parent).as_posix() for p in skill_md.parent.rglob("*")
                 if p.is_file() and p.name != "SKILL.md" and "__pycache__" not in p.parts
             )[:50]
             out.append({

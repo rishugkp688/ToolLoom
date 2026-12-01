@@ -23,6 +23,9 @@ class Provider(Protocol):
     ``capabilities``, then register the class in ``gateway.PROVIDER_TYPES``.
     Subclassing ``HttpProvider`` gives retries, redaction and the ``efforts`` config
     override for free; then only ``default_caps`` needs writing.
+
+    Optional: ``context_window(model) -> int | None``, the model's window when the
+    model list doesn't carry it (the gateway asks before assuming its default).
     """
 
     name: str

@@ -110,7 +110,8 @@ def _snapshot(root: Path) -> dict[str, int] | None:
                     if entry.name not in SKIP_DIRS:
                         stack.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
-                    out[os.path.relpath(entry.path, root)] = entry.stat().st_mtime_ns
+                    rel = os.path.relpath(entry.path, root).replace(os.sep, "/")
+                    out[rel] = entry.stat().st_mtime_ns
             except OSError:
                 continue
             if len(out) > MAX_SCAN:
@@ -143,9 +144,9 @@ def _shown_path(path: str, workspace: Path) -> str:
     """A written file as the caller can use it: relative when it's in the workspace."""
     target = Path(path).expanduser()
     if not target.is_absolute():
-        return os.path.normpath(path)
+        return Path(os.path.normpath(path)).as_posix()
     try:
-        return str(target.resolve().relative_to(workspace.resolve()))
+        return target.resolve().relative_to(workspace.resolve()).as_posix()
     except ValueError:
         return path
 
@@ -179,6 +180,14 @@ def _hint(
 ) -> str:
     """A concrete next step for a failed delegation (what to fix, and whether to retry)."""
     code = error.get("code")
+    if code == "auth" and spec.get("type") == "bedrock":
+        return (
+            f"{provider} (Amazon Bedrock) rejected the AWS credentials. Bedrock uses the "
+            "AWS credential chain, not an API key: run `aws sso login` (for an SSO "
+            "profile), or set AWS_PROFILE and AWS_REGION (or AWS access keys) in the agent "
+            "server's environment, then restart it; or pass a model_id on another "
+            "provider. Retrying with the same credentials will fail again."
+        )
     if code == "auth":
         env = spec.get("api_key_env")
         if not spec.get("api_key") and env and not os.environ.get(env):
@@ -391,6 +400,7 @@ def create_agent_server(
         set_effort = bool(effort and effort.strip())  # "default" resets to the provider's
         effort = check_effort(effort)  # reject a bad level before opening a session
         live = runtime.live.get(session_id) if session_id else None
+        opened = live is None  # this call opened it, so closes it again if it can't run
         if live is None:
             # Default to the caller's folder; the server's own is the fallback.
             ws = _caller_workspace(ctx) or workspace
@@ -398,13 +408,18 @@ def create_agent_server(
                 ws = (ws / Path(workspace_dir).expanduser()).resolve()
                 if not ws.is_dir():
                     raise ValueError(f"workspace_dir {ws} is not a folder")
+            # A resumed session keeps its own model unless model_id says otherwise; the
+            # server's default is only for new sessions.
+            want = model_id if session_id else model_id or model
             try:
-                live = await runtime.open(session_id, workspace=ws, model=model_id or model)
+                live = await runtime.open(session_id, workspace=ws, model=want)
             except (FileNotFoundError, KeyError) as exc:
                 raise ValueError(f"unknown session_id {session_id!r}") from exc
         if live.task is not None and not live.task.done():
             raise ValueError(f"session {session_id} is already running a task")
         if live.external:
+            if opened:  # don't keep a session open (past MAX_LIVE) that can't run here
+                await runtime.close_session(live.id)
             raise ValueError(
                 f"session {session_id} is running in another ToolLoom process (e.g. the web "
                 "UI); wait for it to finish or start a new session"

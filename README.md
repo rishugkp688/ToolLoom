@@ -84,7 +84,9 @@ uv tool install "toolloom[web] @ git+https://github.com/rishugkp688/ToolLoom"
 ```
 
 ToolLoom works with any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM,
-OpenRouter…) and with Anthropic's Messages API. See
+OpenRouter…), with Anthropic's Messages API and with Amazon Bedrock
+(`uv sync --extra bedrock`, then `uv run toolloom -b bedrock`). It always shows which
+backend served a reply. It runs on Linux, macOS and Windows. See
 [docs/configuration.md](docs/configuration.md).
 
 ## Terminal
@@ -93,6 +95,7 @@ OpenRouter…) and with Anthropic's Messages API. See
 | --- | --- |
 | `-C <dir>` | Work in another folder (default: the current one) |
 | `-m <model>` | Pick a model; `provider:model` picks a provider too, e.g. `ollama:qwen3:8b` |
+| `-b <backend>` | Backend for bare model ids, e.g. `bedrock` (and its default model if `-m` isn't given) |
 | `-e <level>` | Reasoning effort: `low`, `medium`, `high`, `xhigh`, `max` or `default` |
 | `-p "<prompt>"` | Run one prompt and exit. A provider error or an unfinished turn (such as hitting the step limit) exits with status 1 |
 | `-i <image>` | Attach an image to the `-p` prompt (repeatable) |
@@ -100,7 +103,7 @@ OpenRouter…) and with Anthropic's Messages API. See
 | `-r <id>` | Resume a session by id |
 | `--confirm` | Ask before each tool call except `read` |
 
-In the REPL: `/help`, `/new`, `/sessions`, `/resume <id>`, `/model [id]`, `/models`,
+In the REPL: `/help`, `/new`, `/sessions`, `/resume <id>`, `/model [id]`, `/models [backend]`, `/backend [name]`,
 `/effort [level]`, `/compact [focus]`, `/tools`, `/skills`, `/exit`. End a line with `\` to continue it.
 Ctrl-C stops a running turn.
 
@@ -147,7 +150,7 @@ server defaults. The browser also remembers your recent workspace and model.
 
 ```
 toolloom/
-  llm/          LLM gateway: neutral types, one adapter per API (OpenAI, Anthropic, Command Code), routing
+  llm/          LLM gateway: neutral types, one adapter per API (OpenAI, Anthropic, Command Code, Bedrock), routing
   tools/        the built-in MCP server, the Python kernel (with skill and image helpers), the MCP hub
   core/         the agent loop, context management, sessions, system prompt, runtime
   interfaces/   the terminal REPL, the web UI and the subagent MCP server

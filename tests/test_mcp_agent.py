@@ -302,7 +302,7 @@ async def test_files_changed_from_python_are_reported(make_runtime, workspace):
     rt = make_runtime([
         call("python", "p1", code=(
             "import os\nopen('made.txt', 'w').write('hi')\nos.remove('old.txt')\n"
-            "open('node_modules/skip.js', 'w').write('x')\nsh('echo y > ./shell.txt')"
+            "open('node_modules/skip.js', 'w').write('x')\nsh('echo y> shell.txt')"
         )),
         call("write", "w1", path="./made.txt", content="hi again"),
         "done",

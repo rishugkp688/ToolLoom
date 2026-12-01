@@ -187,9 +187,12 @@ export function placeNear(el, anchor, { align = "left", gap = 6, prefer = "below
 }
 
 let openMenu = null;
-export function closeMenu() { if (openMenu) { openMenu.remove(); openMenu = null; } }
+let openMenuAnchor = null;
+export function closeMenu() { if (openMenu) { openMenu.remove(); openMenu = null; openMenuAnchor = null; } }
 
 export function menu(anchor, items, { align = "right" } = {}) {
+  // Clicking the same control again closes its menu instead of reopening it.
+  if (openMenu && openMenuAnchor === anchor) { closeMenu(); return null; }
   closeMenu();
   const m = h("div.menu", items.map((it) => it === "-" ? h("div.menu-sep")
     : h("button.menu-item", { class: it.danger ? "danger" : "", onclick: (e) => { e.stopPropagation(); closeMenu(); it.run(); } },
@@ -200,9 +203,12 @@ export function menu(anchor, items, { align = "right" } = {}) {
   floatingHost(anchor).append(m);
   placeNear(m, anchor, { align });
   openMenu = m;
+  openMenuAnchor = anchor;
   return m;
 }
-document.addEventListener("mousedown", (e) => { if (openMenu && !openMenu.contains(e.target)) closeMenu(); });
+document.addEventListener("mousedown", (e) => {
+  if (openMenu && !openMenu.contains(e.target) && !openMenuAnchor?.contains(e.target)) closeMenu();
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && openMenu) {
     closeMenu();

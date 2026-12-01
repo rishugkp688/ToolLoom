@@ -5,17 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ToolLoom</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <script>
-    // Apply the theme before first paint (no flash).
-    try {
-      const p = JSON.parse(localStorage.getItem("toolloom.prefs") || "{}");
-      const t = p.theme && p.theme !== "system" ? p.theme
-        : (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-      document.documentElement.dataset.theme = t;
-      if (p.sidebar === false) document.documentElement.classList.add("no-sidebar");
-      document.documentElement.style.setProperty("--thread-w", { normal: "820px", wide: "1080px", full: "100%" }[p.width || "wide"]);
-    } catch (_) { document.documentElement.dataset.theme = "dark"; }
-  </script>
+  <!-- a classic script, not a module: it runs before first paint -->
+  <script src="/static/js/theme.js"></script>
   <link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>

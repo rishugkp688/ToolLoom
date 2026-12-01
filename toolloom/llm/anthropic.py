@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from .base import HttpProvider, parse_json_args
@@ -38,6 +38,7 @@ _STREAM_ERRORS = {
     "invalid_request_error": ("bad_request", False),
 }
 _FAMILY = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)")
+_OLD = re.compile(r"claude-(\d+)(?:[-.](\d))?(?!\d)")  # version before the family name
 
 
 def claude_generation(model: str) -> tuple[int, int]:
@@ -49,10 +50,25 @@ def claude_generation(model: str) -> tuple[int, int]:
         return (0, 0)
     match = _FAMILY.search(name)
     if match is None:
-        return (3, 0) if re.search(r"claude-\d", name) else (99, 0)  # claude-3-5-sonnet...
+        old = _OLD.search(name)  # claude-3-5-sonnet, claude-2.1
+        if old:
+            return int(old.group(1)), int(old.group(2) or 0)
+        if re.search(r"claude-(instant-)?v\d", name):  # claude-v2, claude-instant-v1
+            return (2, 0)
+        return (99, 0)
     if match.group(1) in ("fable", "mythos"):
         return (99, 0)
     return int(match.group(2)), int(match.group(3) or 0)
+
+
+def claude_max_tokens(model: str, default: int = 32000) -> int:
+    """A max_tokens a model accepts when the caller sets none: `default` from Claude 3.7
+    on (and for models that aren't Claude); Claude 3.5 caps output at 8192, older
+    models at 4096."""
+    gen = claude_generation(model)
+    if gen == (0, 0) or gen >= (3, 7):
+        return default
+    return min(default, 8192 if gen >= (3, 5) else 4096)
 
 
 def claude_caps(model: str) -> ModelCaps:
@@ -114,131 +130,180 @@ class AnthropicProvider(HttpProvider):
         max_tokens: int | None = None,
         effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        payload: dict[str, Any] = {
-            "model": model,
-            "max_tokens": max_tokens or self.default_max_tokens,
-            "messages": to_anthropic_messages(messages),
-            "stream": True,
-        }
-        if effort:
-            payload["output_config"] = {"effort": effort}
-        thinking_setting = thinking_config(model)
-        if thinking_setting:
-            payload["thinking"] = thinking_setting
-        if system:
-            payload["system"] = [
-                {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
-            ]
-        if tools:
-            payload["tools"] = [
-                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
-                for t in tools
-            ]
+        payload = anthropic_payload(
+            model=model, system=system, messages=messages, tools=tools,
+            max_tokens=max_tokens or claude_max_tokens(model, self.default_max_tokens),
+            effort=effort,
+        )
+        payload = {"model": model, **payload, "stream": True}
+        async for event in assemble_stream(
+            self._frames(payload), name=self.name, model=model, redact=self._redact
+        ):
+            yield event
 
-        blocks: dict[int, dict[str, Any]] = {}
-        usage = Usage()
-        stop = None
-        done = False
-
+    async def _frames(self, payload: dict[str, Any]) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         async for event, data in self._sse("/messages", payload, self._headers()):
             try:
                 frame = json.loads(data)
             except json.JSONDecodeError:
                 continue
-            kind = frame.get("type", event)
-            if kind == "error":
-                error = frame.get("error") or {}
-                code, retryable = _STREAM_ERRORS.get(
-                    error.get("type") if isinstance(error, dict) else None, (None, False)
-                )
-                raise ProviderError(
-                    f"{self.name}: {self._redact(json.dumps(error))}",
-                    code=code, retryable=retryable,
-                )
-            if kind == "message_stop":
-                done = True
-                break
-            if kind == "message_start":
-                u = (frame.get("message") or {}).get("usage") or {}
-                usage = Usage(
-                    input_tokens=int(u.get("input_tokens") or 0),
-                    output_tokens=int(u.get("output_tokens") or 0),
-                    cache_read_tokens=int(u.get("cache_read_input_tokens") or 0),
-                    cache_write_tokens=int(u.get("cache_creation_input_tokens") or 0),
-                )
-            elif kind == "content_block_start":
-                idx = frame["index"]
-                block = dict(frame.get("content_block") or {})
-                block.setdefault("text", "")
-                block["_json"] = ""
-                blocks[idx] = block
-                if block.get("type") == "tool_use":
-                    yield ToolCallDelta(
-                        index=idx, id=block.get("id", ""), name=block.get("name", "")
-                    )
-            elif kind == "content_block_delta":
-                block = blocks.setdefault(frame["index"], {"type": "text", "text": "", "_json": ""})
-                delta = frame.get("delta") or {}
-                dtype = delta.get("type")
-                if dtype == "text_delta":
-                    block["text"] += delta.get("text", "")
-                    yield TextDelta(delta.get("text", ""))
-                elif dtype == "thinking_delta":
-                    block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
-                    yield ReasoningDelta(delta.get("thinking", ""))
-                elif dtype == "signature_delta":
-                    block["signature"] = block.get("signature", "") + delta.get("signature", "")
-                elif dtype == "input_json_delta":
-                    block["_json"] += delta.get("partial_json", "")
-            elif kind == "message_delta":
-                reason = (frame.get("delta") or {}).get("stop_reason")
-                if reason:
-                    stop = _STOP.get(reason, reason)
-                u = frame.get("usage") or {}
-                if u.get("output_tokens") is not None:
-                    usage.output_tokens = int(u["output_tokens"])
-                if u.get("input_tokens"):
-                    usage.input_tokens = int(u["input_tokens"])
+            if isinstance(frame, dict):
+                yield event, frame
 
-        if stop is None and not done:
-            raise ProviderError(
-                f"{self.name}: stream ended before the message finished",
-                retryable=True, code="connection",
+
+def anthropic_payload(
+    *,
+    model: str,
+    system: str,
+    messages: list[Message],
+    tools: list[ToolSpec],
+    max_tokens: int,
+    effort: str | None = None,
+) -> dict[str, Any]:
+    """A Messages API request body, without "model" and "stream" (Bedrock takes the
+    model in the URL and streams by endpoint)."""
+    payload: dict[str, Any] = {
+        "max_tokens": max_tokens,
+        "messages": to_anthropic_messages(messages),
+    }
+    if effort:
+        payload["output_config"] = {"effort": effort}
+    thinking_setting = thinking_config(model)
+    if thinking_setting:
+        payload["thinking"] = thinking_setting
+    if system:
+        payload["system"] = [
+            {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+        ]
+    if tools:
+        payload["tools"] = [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in tools
+        ]
+    return payload
+
+
+async def assemble_stream(
+    frames: AsyncIterator[tuple[str, dict[str, Any]]],
+    *,
+    name: str,
+    model: str,
+    redact: Callable[[str], str] = lambda text: text,
+) -> AsyncIterator[StreamEvent]:
+    """Turn Messages API stream events (event name, decoded frame) into deltas and a
+    final Completion. Shared by every transport that carries these events."""
+    blocks: dict[int, dict[str, Any]] = {}
+    usage = Usage()
+    stop = None
+    done = False
+
+    async for event, frame in frames:
+        kind = frame.get("type", event)
+        if kind == "error":
+            error = frame.get("error") or {}
+            code, retryable = _STREAM_ERRORS.get(
+                error.get("type") if isinstance(error, dict) else None, (None, False)
             )
-        stop = stop or "end_turn"
-        text, thinking, calls, raw = [], [], [], []
-        for _, block in sorted(blocks.items()):
-            btype = block.get("type")
-            if btype == "text":
-                text.append(block["text"])
-                raw.append({"type": "text", "text": block["text"]})
-            elif btype == "thinking":
-                thinking.append(block.get("thinking", ""))
-                item = {"type": "thinking", "thinking": block.get("thinking", "")}
-                if block.get("signature"):  # Claude signs its thinking; others may not
-                    item["signature"] = block["signature"]
-                raw.append(item)
-            elif btype == "tool_use":
-                args = parse_json_args(block["_json"]) if block["_json"] else block.get("input", {})
-                calls.append(ToolCall(id=block["id"], name=block["name"], arguments=args))
-                raw.append({"type": "tool_use", "id": block["id"], "name": block["name"],
-                            "input": args})
-            elif btype:  # redacted_thinking and anything newer: keep it to send back as is
-                raw.append({k: v for k, v in block.items()
-                            if not k.startswith("_") and not (k == "text" and not v)})
-        signature = next((b["signature"] for b in reversed(raw) if b.get("signature")), None)
-        message = Message(
-            role="assistant",
-            content="".join(text),
-            tool_calls=calls,
-            reasoning="".join(thinking) or None,
-            reasoning_signature=signature,
-            raw={"anthropic": raw} if raw else None,
-            usage=usage,
-            stop_reason=stop,
-            model=model,
+            raise ProviderError(
+                f"{name}: {redact(json.dumps(error))}",
+                code=code, retryable=retryable,
+            )
+        if kind == "message_stop":
+            done = True
+            break
+        if kind == "message_start":
+            u = (frame.get("message") or {}).get("usage") or {}
+            usage = Usage(
+                input_tokens=int(u.get("input_tokens") or 0),
+                output_tokens=int(u.get("output_tokens") or 0),
+                cache_read_tokens=int(u.get("cache_read_input_tokens") or 0),
+                cache_write_tokens=int(u.get("cache_creation_input_tokens") or 0),
+            )
+        elif kind == "content_block_start":
+            idx = _index(frame, name)
+            block = dict(frame.get("content_block") or {})
+            block.setdefault("text", "")
+            block["_json"] = ""
+            blocks[idx] = block
+            if block.get("type") == "tool_use":
+                yield ToolCallDelta(
+                    index=idx, id=block.get("id", ""), name=block.get("name", "")
+                )
+        elif kind == "content_block_delta":
+            block = blocks.setdefault(
+                _index(frame, name), {"type": "text", "text": "", "_json": ""}
+            )
+            delta = frame.get("delta") or {}
+            dtype = delta.get("type")
+            if dtype == "text_delta":
+                block["text"] += delta.get("text", "")
+                yield TextDelta(delta.get("text", ""))
+            elif dtype == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+                yield ReasoningDelta(delta.get("thinking", ""))
+            elif dtype == "signature_delta":
+                block["signature"] = block.get("signature", "") + delta.get("signature", "")
+            elif dtype == "input_json_delta":
+                block["_json"] += delta.get("partial_json", "")
+        elif kind == "message_delta":
+            reason = (frame.get("delta") or {}).get("stop_reason")
+            if reason:
+                stop = _STOP.get(reason, reason)
+            u = frame.get("usage") or {}
+            if u.get("output_tokens") is not None:
+                usage.output_tokens = int(u["output_tokens"])
+            if u.get("input_tokens"):
+                usage.input_tokens = int(u["input_tokens"])
+
+    if stop is None and not done:
+        raise ProviderError(
+            f"{name}: stream ended before the message finished",
+            retryable=True, code="connection",
         )
-        yield Completion(message=message, stop_reason=stop, usage=usage)
+    stop = stop or "end_turn"
+    text, thinking, calls, raw = [], [], [], []
+    for _, block in sorted(blocks.items()):
+        btype = block.get("type")
+        if btype == "text":
+            text.append(block["text"])
+            raw.append({"type": "text", "text": block["text"]})
+        elif btype == "thinking":
+            thinking.append(block.get("thinking", ""))
+            item = {"type": "thinking", "thinking": block.get("thinking", "")}
+            if block.get("signature"):  # Claude signs its thinking; others may not
+                item["signature"] = block["signature"]
+            raw.append(item)
+        elif btype == "tool_use":
+            args = parse_json_args(block["_json"]) if block["_json"] else block.get("input", {})
+            call_id, tool = block.get("id", ""), block.get("name", "")
+            calls.append(ToolCall(id=call_id, name=tool, arguments=args))
+            raw.append({"type": "tool_use", "id": call_id, "name": tool, "input": args})
+        elif btype:  # redacted_thinking and anything newer: keep it to send back as is
+            raw.append({k: v for k, v in block.items()
+                        if not k.startswith("_") and not (k == "text" and not v)})
+    signature = next((b["signature"] for b in reversed(raw) if b.get("signature")), None)
+    message = Message(
+        role="assistant",
+        content="".join(text),
+        tool_calls=calls,
+        reasoning="".join(thinking) or None,
+        reasoning_signature=signature,
+        raw={"anthropic": raw} if raw else None,
+        usage=usage,
+        stop_reason=stop,
+        model=model,
+    )
+    yield Completion(message=message, stop_reason=stop, usage=usage)
+
+
+def _index(frame: dict[str, Any], name: str) -> int:
+    idx = frame.get("index")
+    if not isinstance(idx, int) or isinstance(idx, bool):
+        raise ProviderError(
+            f"{name}: malformed stream event: {frame.get('type')} without a block index",
+            retryable=True, code="provider",
+        )
+    return idx
 
 
 def _image_block(image: Image) -> dict[str, Any]:
@@ -279,9 +344,11 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
             )
         elif m.role == "assistant" and m.raw and m.raw.get("anthropic"):
             # Replay the response block for block: thinking blocks must come back unchanged.
+            # Unsigned thinking (a model that doesn't sign, a cut-off stream) is rejected.
             push("assistant", [
                 dict(b) for b in m.raw["anthropic"]
                 if not (b.get("type") == "text" and not b.get("text", "").strip())
+                and not (b.get("type") == "thinking" and not b.get("signature"))
             ] or [{"type": "text", "text": "(empty)"}])
         elif m.role == "assistant":
             blocks: list[dict[str, Any]] = []

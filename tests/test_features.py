@@ -18,7 +18,7 @@ from toolloom.llm.fake import call
 from toolloom.llm.types import Message
 from toolloom.tools.kernel import Kernel
 
-from .conftest import collect
+from .conftest import PY, can_symlink, collect, sleep_cmd
 
 
 def test_clean_title():
@@ -85,7 +85,8 @@ async def test_agent_creates_skill_then_runs_its_script(make_runtime, workspace)
     assert (skill_dir / "SKILL.md").read_text().startswith("---\nname: greeter\n")
     # the new skill shows up in the system prompt immediately
     assert "- greeter: Greets people by name" in live.system_prompt()
-    run = f"sh('python {skill_dir}/scripts/greet.py Ada')"
+    script = (skill_dir / "scripts" / "greet.py").as_posix()
+    run = f"sh({f'{PY} {script} Ada'!r})"
     rt.fake.queue(call("python", "c2", code=run), "ok")
     events = await collect(live.run("greet Ada"))
     result = next(e for e in events if e["type"] == "tool_result")
@@ -97,7 +98,8 @@ async def test_bg_jobs(workspace):
     k = Kernel(workspace)
     try:
         out, err = await k.execute(
-            "j = bg('echo server-ready; sleep 30', name='srv')\nj.wait_for('server-ready', 10)")
+            f"j = bg({'echo server-ready&& ' + sleep_cmd(30)!r}, name='srv')\n"
+            "j.wait_for('server-ready', 10)")
         assert out.strip() == "True" and not err
         out, _ = await k.execute("list(jobs()), j.alive")
         assert out.strip() == "(['srv'], True)"
@@ -135,7 +137,7 @@ def test_install_archive_and_zip_slip(tmp_path):
 
 def test_web_skills_prompt_and_tools(make_runtime, workspace):
     rt = make_runtime([])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         # built-in tools are listed from the MCP server itself
         tools = client.get("/api/tools").json()
@@ -183,7 +185,7 @@ def test_prompt_lists_installed_programs(monkeypatch, tmp_path):
     assert "playwright browsers" in text.split("not installed:")[1]
     # no uv: the kernel's interpreter installs with its own pip
     assert f"interpreter: {sys.executable} (Python" in text
-    assert f"`{sys.executable} -m pip install <package>`" in text
+    assert f"`{prompt._quote(sys.executable)} -m pip install <package>`" in text
 
     monkeypatch.setattr(prompt.shutil, "which", lambda exe: f"/usr/bin/{exe}")
     other = prompt.build_system_prompt(
@@ -257,6 +259,8 @@ def test_skill_install_rejects_option_urls_and_drops_symlinks(tmp_path):
 
     with pytest.raises(ValueError, match="URL"):
         install_url(tmp_path / "skills", "--upload-pack=touch /tmp/pwned")
+    if not can_symlink(tmp_path):
+        pytest.skip("creating symlinks needs Developer Mode or admin rights on Windows")
     secret = tmp_path / "secret.txt"
     secret.write_text("private key")
     src = tmp_path / "src" / "evil"
@@ -288,6 +292,9 @@ def test_git_skill_selection_stays_within_checkout(tmp_path, monkeypatch):
     import pytest
 
     from toolloom.core.skills import install_url
+
+    if not can_symlink(tmp_path):
+        pytest.skip("creating symlinks needs Developer Mode or admin rights on Windows")
 
     def clone(args, **kwargs):
         from pathlib import Path

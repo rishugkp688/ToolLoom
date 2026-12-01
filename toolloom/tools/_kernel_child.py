@@ -31,17 +31,33 @@ import traceback
 
 _PROTO_IN = os.fdopen(os.dup(0), "r", encoding="utf-8")
 _PROTO_OUT = os.fdopen(os.dup(1), "w", encoding="utf-8")
-_null = os.open(os.devnull, os.O_RDWR)
+_null = os.open(os.devnull, os.O_RDWR | getattr(os, "O_BINARY", 0))
 os.dup2(_null, 0)
 os.dup2(_null, 1)
 os.dup2(_null, 2)
 sys.stdin = open(os.devnull)  # noqa: SIM115
+# Cell output goes to a file that the host reads back as UTF-8: write plain "\n" line
+# endings (Windows text mode would turn every "\n" into "\r\n").
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(newline="\n", encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+_POSIX = os.name == "posix"
+# sh() and bg() commands get their own process group, so a timeout, interrupt or
+# stop() reaches everything they started (and a Ctrl-Break sent to the kernel's
+# group on Windows does not reach them).
+_GROUP = {"start_new_session": True} if _POSIX else {
+    "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+}
 
 _KERNEL_FILE = os.path.abspath(__file__)
 _WORKSPACE = os.getcwd()
 _cell_counter = 0
 _tool_index: dict = {}
 _loop = asyncio.new_event_loop()
+_ctrl_handler = None  # Windows: the console handler that turns Ctrl-Break into SIGINT
+_executing = False  # a cell is running: only then does an interrupt raise KeyboardInterrupt
 
 
 def _send(obj):
@@ -70,7 +86,12 @@ def _call_tool(server, tool, args):
     global _call_id
     _call_id += 1
     _send({"op": "call", "id": _call_id, "server": server, "tool": tool, "args": args})
-    msg = _recv()
+    while True:
+        msg = _recv()
+        # Skip a stale answer: the host answers an interrupted call itself, and the
+        # cell may have caught the KeyboardInterrupt before that answer arrived.
+        if msg.get("op") == "result" and msg.get("id") == _call_id:
+            break
     if not msg.get("ok"):
         raise ToolError(msg.get("error") or "tool call failed")
     return msg.get("value")
@@ -160,7 +181,6 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
     The command runs in its own process group, so a timeout or an interrupt stops
     everything it started, not just the shell. A timeout returns a failed result with
     the output so far instead of raising."""
-    posix = os.name == "posix"
     proc = subprocess.Popen(
         cmd,
         shell=True,
@@ -170,13 +190,13 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        start_new_session=posix,
+        **_GROUP,
     )
     marker = _track_group(proc, "sh")
     timed_out = False
     try:
         try:
-            out, _ = proc.communicate(timeout=timeout)
+            out, _ = _communicate(proc, timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_group(proc)
@@ -201,21 +221,50 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
     return ShellResult(proc.returncode, out)
 
 
-def _kill_group(proc, sig=signal.SIGKILL):
+def _communicate(proc, timeout):
+    """proc.communicate(), interruptible on Windows too. There a blocking wait for the
+    pipe-reader threads can't be interrupted, so an interrupt would only arrive once the
+    command finished; waiting in short steps lets the KeyboardInterrupt through."""
+    if _POSIX:
+        return proc.communicate(timeout=timeout)
+    import time
+
+    end = None if timeout is None else time.monotonic() + timeout
+    while True:
+        step = 0.25 if end is None else max(0.0, min(0.25, end - time.monotonic()))
+        try:
+            return proc.communicate(timeout=step)
+        except subprocess.TimeoutExpired:
+            if end is not None and time.monotonic() >= end:
+                raise
+
+
+def _kill_group(proc, sig=None):
+    """Kill a command and everything it started (SIGKILL unless `sig` says otherwise).
+    Windows has no process groups to signal: taskkill /T ends the process tree."""
     try:
-        if os.name == "posix":
-            os.killpg(proc.pid, sig)
+        if _POSIX:
+            os.killpg(proc.pid, signal.SIGKILL if sig is None else sig)
         else:
-            proc.kill()
+            _taskkill(proc.pid)
+            if proc.poll() is None:
+                proc.kill()
     except (ProcessLookupError, PermissionError, OSError):
         pass
 
 
+def _taskkill(pid):
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
 def _track_group(proc, kind):
     """Commands run in their own process group, outside the kernel's. Leave a marker
-    naming the group so the host can kill it too when it kills the kernel."""
+    naming the group so the host can kill it too when it kills the kernel. POSIX
+    only: on Windows the host's taskkill /T on the kernel ends the command's tree, and
+    killing a recorded pid later could hit an unrelated process that reused it."""
     track = os.environ.get("TOOLLOOM_KERNEL_TMP")
-    if os.name != "posix" or not track:
+    if not track or not _POSIX:
         return None
     marker = os.path.join(track, f"{kind}-{proc.pid}.pgid")
     try:
@@ -231,6 +280,21 @@ def _untrack_group(marker):
         try:
             os.unlink(marker)
         except OSError:
+            pass
+
+
+def _untrack_finished_jobs():
+    """Drop the markers of bg() jobs whose process group is gone, so a later kill
+    of the kernel doesn't signal a group id the system may have reused."""
+    for job in _jobs.values():
+        if job._marker is None or job.alive:
+            continue
+        try:
+            os.killpg(job.pid, 0)  # still has members (something the shell started)
+        except ProcessLookupError:
+            _untrack_group(job._marker)
+            job._marker = None
+        except OSError:  # e.g. EPERM: the group exists
             pass
 
 
@@ -278,7 +342,7 @@ class BgProcess:
     def stop(self):
         """Stop the command and everything it started (its whole process group)."""
         if self.alive:
-            _kill_group(self.proc, signal.SIGTERM)
+            _kill_group(self.proc, signal.SIGTERM if _POSIX else None)
             try:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
@@ -286,6 +350,7 @@ class BgProcess:
         _kill_group(self.proc)  # children that ignored SIGTERM or outlived the shell
         self.proc.wait()
         _untrack_group(self._marker)
+        self._marker = None
         return self.proc.returncode
 
     def __repr__(self):
@@ -305,8 +370,7 @@ def bg(cmd, name=None, cwd=None):
     # Its own process group, so stop() reaches what the shell started (a compound
     # command keeps the shell as parent) and an interrupt of the cell doesn't.
     proc = subprocess.Popen(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=out, stderr=subprocess.STDOUT,
-                            start_new_session=os.name == "posix")
+                            stdout=out, stderr=subprocess.STDOUT, **_GROUP)
     out.close()  # the child has its own copy
     _jobs[name] = BgProcess(name, cmd, proc, log, _track_group(proc, "bg"))
     return _jobs[name]
@@ -387,7 +451,8 @@ class Skill:
         for root, dirs, names in os.walk(self.path):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
             for n in sorted(names):
-                out.append(os.path.relpath(os.path.join(root, n), self.path))
+                rel = os.path.relpath(os.path.join(root, n), self.path)
+                out.append(rel.replace(os.sep, "/"))
         return out
 
     def _inside(self, rel):
@@ -413,15 +478,22 @@ class Skill:
         target = self._inside(script)
         runner = {".py": [sys.executable], ".sh": ["bash"], ".js": ["node"]}
         argv = runner.get(os.path.splitext(target)[1], []) + [target, *map(str, args)]
-        proc = subprocess.run(
-            argv, timeout=timeout, text=True, errors="replace", stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(
+            argv, text=True, errors="replace", stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             cwd=_WORKSPACE,
             env={**os.environ, "SKILL_DIR": self.path},
         )
-        if not quiet and proc.stdout:
-            print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n")
-        return ShellResult(proc.returncode, proc.stdout)
+        try:
+            out, _ = _communicate(proc, timeout)
+        except BaseException:  # a timeout (raised, as subprocess.run does) or an interrupt
+            proc.kill()
+            proc.wait()
+            raise
+        out = out or ""
+        if not quiet and out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        return ShellResult(proc.returncode, out)
 
     def load(self, module):
         """Import one of the skill's Python files into this kernel and return the module."""
@@ -584,18 +656,25 @@ def _format_error(exc):
 
 
 def _execute(msg):
-    global _tool_index
+    global _tool_index, _executing
+    _untrack_finished_jobs()
     _tool_index = msg.get("tools") or {}
     _shown.clear()
     sys.stdout.flush()
     sys.stderr.flush()
-    fd = os.open(msg["out"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # O_BINARY: on Windows a text-mode descriptor turns each "\n" into "\r\n" on write
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(msg["out"], flags, 0o600)
     os.dup2(fd, 1)
     os.dup2(fd, 2)
     os.close(fd)
     failed = False
     try:
-        _run_cell(msg["code"])
+        try:
+            _executing = True
+            _run_cell(msg["code"])
+        finally:
+            _executing = False  # a late interrupt from here on is ignored
     except SystemExit as exc:
         print(f"SystemExit: {exc.code}")
     except BaseException as exc:  # noqa: BLE001 - report everything to the model
@@ -610,7 +689,41 @@ def _execute(msg):
     return failed
 
 
+def _windows_interrupts():
+    """Windows has no SIGINT to send to one process: the host sends Ctrl-Break to the
+    kernel's process group instead, and this turns it into a real SIGINT, so the cell
+    gets a KeyboardInterrupt even inside time.sleep() or an asyncio wait."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        def on_ctrl(event):
+            if event == 1:  # CTRL_BREAK_EVENT
+                signal.raise_signal(signal.SIGINT)
+                return True
+            return False
+
+        if ctypes.windll.kernel32.SetConsoleCtrlHandler(on_ctrl, True):
+            return on_ctrl  # keep a reference: the callback must outlive this frame
+    except (ImportError, AttributeError, OSError):
+        pass
+    return None
+
+
+def _on_interrupt(signum, frame):
+    """An interrupt stops the running cell. One that arrives after the cell finished
+    (the host's stop raced its end) is ignored: raised between cells it would kill
+    the kernel, or break the next cell."""
+    if _executing:
+        raise KeyboardInterrupt
+
+
 def main():
+    global _ctrl_handler
+    signal.signal(signal.SIGINT, _on_interrupt)
+    if not _POSIX:
+        _ctrl_handler = _windows_interrupts()
     for path in reversed(json.loads(os.environ.get("TOOLLOOM_PYTHONPATH", "[]"))):
         if path not in sys.path:
             sys.path.insert(0, path)

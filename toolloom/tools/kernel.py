@@ -45,6 +45,7 @@ class Kernel:
         self._tmp = Path(tempfile.mkdtemp(prefix="toolloom-kernel-"))
         self._cells = 0
         self._reaping: asyncio.Future | None = None  # a killed kernel not yet waited for
+        self._pending_call: Any = None  # id of the Code Mode call the cell is waiting on
         # images the last cell passed to show(), as {"media_type", "data"} dicts
         self.images: list[dict[str, str]] = []
 
@@ -81,9 +82,13 @@ class Kernel:
             limit=64 * 1024 * 1024,
             **kwargs,
         )
-        ready = await asyncio.wait_for(self._read(), 30)
-        if ready.get("op") != "ready":
-            raise RuntimeError(f"kernel failed to start: {ready}")
+        try:
+            ready = await asyncio.wait_for(self._read(), 30)
+            if ready.get("op") != "ready":
+                raise RuntimeError(f"kernel failed to start: {ready}")
+        except BaseException:
+            await self.kill()  # don't keep a half-started kernel as if it were alive
+            raise
 
     async def _read(self) -> dict[str, Any]:
         assert self._proc and self._proc.stdout
@@ -101,6 +106,7 @@ class Kernel:
         """Run ``code``; return (output, is_error). State persists between calls."""
         async with self._lock:
             self.images = []
+            self._pending_call = None
             await self.start()
             self._cells += 1
             out_path = self._tmp / f"cell-{self._cells}.out"
@@ -156,11 +162,15 @@ class Kernel:
                 if self.call_tool is None:
                     reply = {"ok": False, "error": "no MCP tools are available in this kernel"}
                 else:
+                    # Remembered while it runs: an interrupt must answer it, or the
+                    # kernel would never see the interrupt (see _interrupt).
+                    self._pending_call = msg.get("id")
                     try:
                         ok, value = await self.call_tool(msg["server"], msg["tool"], msg["args"])
                     except Exception as exc:  # noqa: BLE001
                         ok, value = False, f"{type(exc).__name__}: {exc}"
                     reply = {"ok": True, "value": value} if ok else {"ok": False, "error": value}
+                self._pending_call = None
                 await self._write({"op": "result", "id": msg.get("id"), **reply})
 
     async def _interrupt(self) -> None:
@@ -168,51 +178,68 @@ class Kernel:
         proc = self._proc
         if proc is None or proc.returncode is not None:
             return
-        if os.name == "posix":
-            try:
-                # Only the kernel process: a running sh() child is killed by sh() when
-                # KeyboardInterrupt unwinds it, while bg() jobs keep running.
+        try:
+            # Only the kernel process: a running sh() child is killed by sh() when
+            # KeyboardInterrupt unwinds it, while bg() jobs keep running. On Windows
+            # the kernel leads its own process group (sh() and bg() commands have
+            # theirs), and its console handler turns Ctrl-Break into SIGINT. With no
+            # console to share (a windowless host) this fails, and the kernel is killed.
+            if os.name == "posix":
                 os.kill(proc.pid, signal.SIGINT)
-                saved, self.call_tool = self.call_tool, None
-                try:
-                    await asyncio.wait_for(self._serve_until_done(), 3)
-                    return
-                finally:
-                    self.call_tool = saved
-            except (TimeoutError, EOFError, ProcessLookupError, OSError):
-                pass
+            else:
+                os.kill(proc.pid, signal.CTRL_BREAK_EVENT)  # type: ignore[attr-defined]
+            if self._pending_call is not None:
+                # The cell waits for this result in a blocking read, where Windows
+                # can't deliver the interrupt: answer it so the cell can stop.
+                pending, self._pending_call = self._pending_call, None
+                await self._write(
+                    {"op": "result", "id": pending, "ok": False, "error": "interrupted"}
+                )
+            saved, self.call_tool = self.call_tool, None
+            try:
+                await asyncio.wait_for(self._serve_until_done(), 3)
+                return
+            finally:
+                self.call_tool = saved
+        except (TimeoutError, EOFError, ProcessLookupError, OSError):
+            pass
         await self.kill()
 
     async def kill(self) -> None:
         proc, self._proc = self._proc, None
-        if proc is not None and proc.returncode is None:
-            try:
-                if os.name == "posix":
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True,
-                        check=False,
-                    )
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
-            self._kill_sh_groups()
-            # Reaped in its own task: if this kill is cancelled mid-wait, the next
-            # kill() or close() still finishes it instead of leaking the process.
-            self._reaping = asyncio.ensure_future(proc.wait())
+        self._pending_call = None
+        if proc is not None:
+            # In its own task: if this kill is cancelled midway, the next kill() or
+            # close() still finishes it instead of leaking the process.
+            self._reaping = asyncio.ensure_future(self._end(proc, self._reaping))
         if self._reaping is not None:
             await asyncio.shield(self._reaping)
             self._reaping = None
 
-    def _kill_sh_groups(self) -> None:
-        """sh() and bg() run each command in its own process group, outside the
-        kernel's, and leave a marker here while it runs; kill those groups along with
-        the kernel."""
-        for marker in self._tmp.glob("*.pgid"):
+    async def _end(self, proc: asyncio.subprocess.Process,
+                   previous: asyncio.Future | None) -> None:
+        if previous is not None:  # an earlier kernel whose kill was cancelled
+            await asyncio.gather(previous, return_exceptions=True)
+        if proc.returncode is None:
             try:
                 if os.name == "posix":
-                    os.killpg(int(marker.read_text()), signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:  # /T: the whole tree, including sh() and bg() commands
+                    await asyncio.to_thread(_taskkill, proc.pid)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            if os.name == "posix":
+                self._kill_sh_groups()
+        await proc.wait()
+
+    def _kill_sh_groups(self) -> None:
+        """POSIX: sh() and bg() run each command in its own process group, outside
+        the kernel's, and leave a marker here while the group exists; kill those groups
+        along with the kernel. (Windows has no groups that outlive their tree:
+        taskkill /T on the kernel ends every command it started.)"""
+        for marker in self._tmp.glob("*.pgid"):
+            try:
+                os.killpg(int(marker.read_text()), signal.SIGKILL)
             except (ValueError, OSError):
                 pass
             marker.unlink(missing_ok=True)
@@ -229,6 +256,11 @@ class Kernel:
             self._tmp.rmdir()
         except OSError:
             pass
+
+
+def _taskkill(pid: int) -> None:
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                   check=False)
 
 
 def _read_capture(path: Path) -> str:

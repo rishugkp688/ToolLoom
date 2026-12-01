@@ -53,7 +53,11 @@ If the backend speaks the OpenAI or Anthropic format, no code is needed: add a
    event stream or a stream that ends early, pass `code=` and `retryable=` yourself,
    as `llm/anthropic.py` does. Callers see these on the `error` event.
 8. Register the class in `PROVIDER_TYPES` in `llm/gateway.py`. Its key is the
-   `type` used in `config.json`.
+   `type` used in `config.json`. The gateway builds it as
+   `cls(name=, base_url=, api_key=, headers=, [efforts=])`; an adapter configured by
+   anything else (no `base_url`, as for Bedrock) gives itself a
+   `from_spec(name, spec, **kwargs)` classmethod, as `llm/bedrock.py` does. Without
+   one, a missing `base_url` makes the provider be skipped with a warning.
 
 A provider that fronts models of several formats composes adapters:
 `llm/commandcode.py` routes each model to the OpenAI or Anthropic adapter using the
@@ -96,7 +100,7 @@ asyncio.run(main())
 ```
 
 Useful methods on the `AgentSession` that `open()` returns: `run(text, images=None)`,
-`agent.steer(text, images=None)`, `compact(focus=None)`, `set_model(model)`,
+`agent.steer(text, images=None)` (returns `False` when it couldn't be queued), `compact(focus=None)`, `set_model(model)`,
 `set_effort(level)` (`None` or `"default"` for the provider's default),
 `effort_info()` (the levels the model accepts and the one actually sent), `info()`
 and `kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls and
@@ -135,8 +139,8 @@ report comes back to the caller. It has three tools:
   task and returns its outcome: the agent's final report, then `session_id`, the
   status, step and token counts, the files it created, modified or deleted, and the
   Python runs it made (each with its `call_id`, so `transcript` can show that check's
-  real output). Pass `session_id` back to continue the same session; its history and
-  kernel state are kept (the 8 most recently used sessions stay warm). Without
+  real output). Pass `session_id` back to continue the same session; its history, model (unless
+  `model_id` is given) and kernel state are kept (the 8 most recently used sessions stay warm). Without
   `workspace_dir` the subagent works in the calling ToolLoom session's folder, or for
   other clients in the server's folder; a relative `workspace_dir` is resolved
   against that folder.

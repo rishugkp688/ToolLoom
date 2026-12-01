@@ -8,6 +8,7 @@ import platform
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +127,23 @@ def available_programs() -> str:
     return line + " (checked just now; no need to re-probe)"
 
 
+def _quote(arg: str) -> str:
+    """Quote one argument for the shell sh() runs: cmd.exe on Windows, else /bin/sh."""
+    return subprocess.list2cmdline([arg]) if sys.platform == "win32" else shlex.quote(arg)
+
+
+def shell_line() -> str:
+    """Which shell sh() and bg() use, so the model writes commands it understands."""
+    if sys.platform == "win32":
+        return (
+            "- Shell: sh() and bg() run commands in cmd.exe, not bash: chain commands with "
+            "`&&`, and run PowerShell with `powershell -NoProfile -Command \"...\"`. For "
+            "anything beyond a simple command, prefer Python (pathlib, shutil, subprocess "
+            "with an argument list) to shell syntax."
+        )
+    return "- Shell: sh() and bg() run commands with /bin/sh."
+
+
 def kernel_python(python: str | None) -> str:
     """Which interpreter the `python` tool runs, and how to add packages to it. The
     default is ToolLoom's own venv, which uv creates without pip, and a bare
@@ -133,9 +151,9 @@ def kernel_python(python: str | None) -> str:
     exe = python or sys.executable
     version = f" (Python {platform.python_version()})" if exe == sys.executable else ""
     if shutil.which("uv"):
-        install = f"uv pip install --python {shlex.quote(exe)} <package>"
+        install = f"uv pip install --python {_quote(exe)} <package>"
     else:
-        install = f"{shlex.quote(exe)} -m pip install <package>"
+        install = f"{_quote(exe)} -m pip install <package>"
     return f"- `python` tool interpreter: {exe}{version} · install packages with `{install}`"
 
 
@@ -170,6 +188,7 @@ def build_system_prompt(
         f"- Workspace root: {workspace}\n"
         f"- OS: {platform.system()} {platform.release()}\n"
         f"- Date: {_dt.date.today().isoformat()}\n"
+        + shell_line() + "\n"
         + kernel_python(python) + "\n"
         + available_programs()
     )

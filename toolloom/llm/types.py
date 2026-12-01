@@ -8,6 +8,7 @@ individual provider adapters.
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -149,6 +150,7 @@ class Message:
     usage: Usage | None = None
     stop_reason: str | None = None
     model: str | None = None
+    provider: str | None = None  # the backend that produced it (set by the gateway)
     duration_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -265,18 +267,22 @@ class ProviderError(Exception):
         if status in (401, 403, 429) or (status or 0) >= 500:
             return False  # e.g. a 429 "too many tokens per minute" is a rate limit
         text = str(self).lower()
-        return status == 413 or any(
-            marker in text
-            for marker in (
-                "context length",
-                "context_length",
-                "too long",
-                "maximum context",
-                "context window",
-                "prompt is too long",
-                "too many tokens",
-            )
-        )
+        if status == 413 or any(marker in text for marker in _OVERFLOW_MARKERS):
+            return True
+        if _TOO_LONG.search(text):  # "prompt is too long", not "description: string too long"
+            return True
+        # "too many tokens" is an overflow unless it is a throttle ("please wait")
+        return "too many tokens" in text and not any(t in text for t in _THROTTLE_MARKERS)
+
+
+_OVERFLOW_MARKERS = (
+    "context length",
+    "context_length",  # OpenAI's context_length_exceeded
+    "maximum context",
+    "context window",
+)
+_TOO_LONG = re.compile(r"\b(prompt|input|messages?|request|conversation)( is| are)? too long\b")
+_THROTTLE_MARKERS = ("wait", "try again", "per minute", "per second", "rate limit", "throttl")
 
 
 def _unknown_model(text: str) -> bool:

@@ -47,16 +47,17 @@ keeps its value, so an earlier file, or the shell, wins.
 | --- | --- | --- |
 | `model` | `deepseek/deepseek-v4-flash` | Model used for new sessions |
 | `default_provider` | `commandcode` | Provider for model ids without a `provider:` prefix |
-| `providers` | `commandcode`, `ollama` | Named providers. An entry with a built-in name extends it, so `{"commandcode": {"efforts": ["low"]}}` keeps its type and URL; a project entry extends the global one the same way |
+| `providers` | `commandcode`, `ollama`, and `bedrock` when boto3 is installed | Named providers. An entry with a built-in name extends it, so `{"commandcode": {"efforts": ["low"]}}` keeps its type and URL; a project entry extends the global one the same way |
 | `mcpServers` | none | External MCP servers (see below) |
 | `context` | see below | Context management thresholds |
 | `context_windows` | none | Window sizes per model reference; they override what the provider reports. `model` and `<default provider>:model` name the same model |
 | `max_steps` | `200` | Model calls allowed per turn |
-| `max_output_tokens` | provider default | Output token limit per model call |
+| `max_output_tokens` | per model | Output token limit per model call. Unset: 32000 for Claude 3.7 and later and for other `/messages` models, 8192 for Claude 3.5, 4096 for older Claude; on Bedrock Converse 8192 (2048 for Llama); OpenAI-compatible endpoints get none, so they decide |
 | `effort` | provider default | Reasoning effort for new sessions: `low`, `medium`, `high`, `xhigh` or `max` (see below) |
 | `python` | this interpreter | Python executable for the kernel, e.g. a project's `.venv/bin/python` (any Python 3.11+; it needs no packages) |
 | `system_prompt_extra` | none | Text appended to the system prompt |
 | `host`, `port` | `127.0.0.1`, `8000` | Where `toolloom web` listens |
+| `allowed_hosts` | none | Extra `Host` names the web UI accepts (e.g. a LAN name). Global config only |
 
 ## Providers and models
 
@@ -70,6 +71,7 @@ the adapter assumes (see [reasoning effort](#reasoning-effort)).
 | `openai` | `/chat/completions` | Ollama, LM Studio, vLLM, OpenRouter, OpenAI and any compatible server |
 | `anthropic` | `/messages` | Anthropic's API, with prompt caching and readable thinking summaries |
 | `commandcode` | both | Command Code: each model goes to the endpoint its model list names (`supported_endpoints`); Claude models use `/messages` |
+| `bedrock` | AWS `bedrock-runtime` | Amazon Bedrock: Claude models through `InvokeModel` with the Anthropic Messages body (thinking, effort and prompt caching as on Anthropic's API), every other model through the Converse API. Needs `toolloom[bedrock]` (boto3) |
 
 Models are referenced as `model` (uses the default provider) or `provider:model`:
 
@@ -77,7 +79,60 @@ Models are referenced as `model` (uses the default provider) or `provider:model`
 toolloom -m deepseek/deepseek-v4-flash      # default provider
 toolloom -m ollama:qwen3:8b                 # the "ollama" provider, model "qwen3:8b"
 toolloom -m anthropic:claude-sonnet-5-5
+toolloom -m bedrock:us.anthropic.claude-opus-5-5
+toolloom -b bedrock                         # Bedrock for bare ids, and its default model
 ```
+
+### Backends: who serves the model
+
+The same model can be reachable through more than one provider (Claude through
+Command Code, Anthropic and Bedrock, say), so ToolLoom always says which one, called
+the backend, a request goes to:
+
+- `-b/--backend <name>` (or `TOOLLOOM_PROVIDER`) picks the backend for model ids
+  given without a `backend:` prefix. Without an explicit model (`-m`,
+  `TOOLLOOM_MODEL`, or `COMMANDCODE_MODEL` when the backend is `commandcode`), the
+  model becomes that backend's `default_model` when it has one. A backend set only
+  by `default_provider` in config.json uses config.json's `model` if set, else its
+  `default_model`.
+- In the terminal, `/backend` lists the backends and `/backend <name>` moves the
+  session there: the same model if that backend lists it, else its `default_model`;
+  without one it keeps the model id and warns that the backend doesn't list it.
+  `/models [backend]` lists the models per backend. Each turn ends with a dim
+  `· via <backend> · <model>` line (on stderr, so `-p` output stays clean).
+- In the web UI the model pill carries a backend badge, the model picker has a tab
+  per backend, and each turn's footer reads `<model> · via <backend>`.
+- Every assistant message in the transcript records its `provider`, and a session
+  stores its model as `backend:model`, so resuming it later goes to the same backend
+  even if the default changed.
+
+### Amazon Bedrock
+
+A checkout's plain `uv sync` already installs boto3 (it is in the default `dev`
+group); for a pip or `uv tool` install, add the extra (`toolloom[web,bedrock]`). The
+`bedrock` backend is then built in. It uses the standard AWS credential chain
+(environment variables, `~/.aws/credentials`, SSO, `AWS_PROFILE`) and needs a region
+(`AWS_REGION`, `AWS_DEFAULT_REGION` or the profile's). No API key is involved.
+
+```json
+{"providers": {"bedrock": {"region": "us-east-1", "profile": "saml",
+                           "default_model": "us.anthropic.claude-opus-5-5"}}}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `region` | AWS region (default: `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's) |
+| `profile` | Named profile from `~/.aws/config` / `~/.aws/credentials` (default: `AWS_PROFILE`) |
+| `endpoint_url` | A VPC endpoint or other `bedrock-runtime` URL |
+| `default_model` | Model used when Bedrock is picked without one (default `us.anthropic.claude-opus-5-5`) |
+
+The model list combines the account's cross-region inference profiles (`us.`, `eu.`,
+`apac.`, `global.` ids, which newer models require) with on-demand text models.
+Bedrock doesn't report context windows; ToolLoom uses the published ones for Claude,
+Nova, Llama, gpt-oss and DeepSeek, and 128K otherwise (override with
+`context_windows`). Errors keep Bedrock's own code: `AccessDeniedException` (the
+identity may not use that model; organisation policies can deny single models),
+`ExpiredTokenException` (sign in again) and `ThrottlingException` (retried).
 
 ### Reasoning effort
 
@@ -98,6 +153,7 @@ For models with an empty list of levels, ToolLoom omits the field.
 | `anthropic` | `output_config.effort` | All five on Claude 4.7 and later (Opus 5.5, Sonnet 5.5, Fable…); `low`–`high` and `max` on 4.6; `low`–`high` on Opus 4.5; none on older Claude models or on other models served over `/messages` |
 | `openai` | `reasoning_effort` | `low`, `medium`, `high` |
 | `commandcode` | as `anthropic` for models on `/messages`, as `openai` for the rest | the same |
+| `bedrock` | as `anthropic` for Claude models; `reasoning_effort` in `additionalModelRequestFields` for `openai.*` (gpt-oss) | Claude: as `anthropic`; gpt-oss: `low`, `medium`, `high`; none on other models |
 
 The table describes ToolLoom's adapter defaults. To configure the levels your
 endpoint accepts, declare them on the provider.
@@ -172,14 +228,31 @@ The `context` object tunes [context management](architecture.md#context-manageme
 | `COMMANDCODE_API_KEY` | API key for the default Command Code provider |
 | `COMMANDCODE_BASE_URL` | Override the Command Code endpoint |
 | `COMMANDCODE_MODEL`, `TOOLLOOM_MODEL` | Default model (`TOOLLOOM_MODEL` wins) |
-| `TOOLLOOM_PROVIDER` | Default provider for bare model ids |
+| `TOOLLOOM_PROVIDER` | Default backend (provider) for bare model ids; without an explicit model (see above), also that backend's `default_model` |
+| `TOOLLOOM_BEDROCK_REGION`, `TOOLLOOM_BEDROCK_PROFILE`, `TOOLLOOM_BEDROCK_MODEL` | Bedrock's `region`, `profile` and `default_model` |
+| `AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`… | The usual AWS settings, read by boto3 |
 | `TOOLLOOM_EFFORT` | Default reasoning effort (overrides `effort` in `config.json`) |
 | `TOOLLOOM_HOME` | Data folder (default `~/.toolloom`) |
 | `TOOLLOOM_HOST`, `TOOLLOOM_PORT` | Web server address |
+| `TOOLLOOM_ALLOWED_HOSTS` | Comma-separated extra `Host` names for the web UI |
 | `MODEL_CONTEXT_WINDOW` | Context window for the default model |
 | `TOOLLOOM_MAX_DEPTH` | How deep [subagents](extending.md#toolloom-as-a-subagent) may nest (default 2) |
 | `TOOLLOOM_DEPTH` | Set by `toolloom agent-server` for what it starts; don't set it yourself |
 | `NO_COLOR` | Disable colour in the terminal |
+
+## Windows
+
+Everything runs natively. The differences the agent sees:
+
+- `sh()` and `bg()` run commands in `cmd.exe` (the system prompt says so); chain
+  with `&&`, or use `powershell -NoProfile -Command "..."`.
+- Stopping a turn interrupts the running cell with a Ctrl-Break that the kernel turns
+  into `KeyboardInterrupt`, so its state survives, as on POSIX. A host without a
+  console (some windowless MCP clients) kills and restarts the kernel instead.
+- Timeouts, `stop()` and kernel restarts end the whole process tree
+  (`taskkill /T`).
+- Sessions are locked across processes with `msvcrt` byte-range locks.
+- If `uv sync` fails to hardlink files in a OneDrive folder, use `UV_LINK_MODE=copy`.
 
 ## System prompt and instructions
 

@@ -78,10 +78,20 @@ class Agent:
         self.context = ContextManager(session, gateway, context)
         self.approve = approve
         self._steering: list[Message] = []
+        # True while the running turn will still read _steering before it ends.
+        self._accepting_steering = False
 
-    def steer(self, text: str, images: list[Image] | None = None) -> None:
-        """Queue a user message to be delivered at the next step of a running turn."""
+    def steer(self, text: str, images: list[Image] | None = None) -> bool:
+        """Queue a user message to be delivered at the next step of a running turn.
+
+        Returns False (and queues nothing) when no turn can deliver it any more: no
+        turn is running, or the running one is past its last step (ending, waiting
+        for its title, failed, or writing its step-limit report). The caller should
+        then send the text as a new turn once the current one has finished."""
+        if not self._accepting_steering:
+            return False
         self._steering.append(Message(role="user", content=text, images=list(images or [])))
+        return True
 
     async def compact(self, focus: str | None = None) -> Event | None:
         window = await self.gateway.context_window(self.model)
@@ -114,24 +124,46 @@ class Agent:
             if title_task is not None and not title_task.done():
                 title_task.cancel()
 
+    def _flush_steering(self) -> list[Event]:
+        """Record the queued steering messages; return their events."""
+        out = []
+        while self._steering:
+            note = self._steering.pop(0)
+            self.session.append(note)
+            out.append({
+                "type": "user",
+                "content": note.content,
+                "images": _image_dicts(note.images),
+                "steered": True,
+            })
+        return out
+
     async def _run(self, text: str, images: list[Image]) -> AsyncIterator[Event]:
+        try:
+            async with aclosing(self._turn(text, images)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            self._accepting_steering = False
+
+    async def _turn(self, text: str, images: list[Image]) -> AsyncIterator[Event]:
+        # Steering an interrupted turn accepted but never delivered comes first: it was
+        # written before this message.
+        for event in self._flush_steering():
+            yield event
         self.session.append(Message(role="user", content=text, images=images))
-        self.session.update_meta(model=self.model)
+        self._accepting_steering = True
+        # qualified ("bedrock:..."), so a resumed session keeps its backend even if the
+        # default backend changes
+        self.session.update_meta(model=self.gateway.qualify(self.model))
         yield {"type": "user", "content": text, "images": _image_dicts(images)}
         window = await self.gateway.context_window(self.model)
         continuations = 0
         overflow_retry = False
 
         for _step in range(self.config.max_steps):
-            while self._steering:
-                note = self._steering.pop(0)
-                self.session.append(note)
-                yield {
-                    "type": "user",
-                    "content": note.content,
-                    "images": _image_dicts(note.images),
-                    "steered": True,
-                }
+            for event in self._flush_steering():
+                yield event
 
             system = self.system_prompt()
             if self.context.maybe_prune(system, window):
@@ -185,17 +217,23 @@ class Agent:
                     try:
                         summary = await self.context.compact(self.model, window)
                     except Exception as inner:  # noqa: BLE001
+                        for event in self._end_steering():
+                            yield event
                         yield _error(exc, f"{exc} (compaction failed: {inner})")
                         yield {"type": "done", "stop_reason": "error"}
                         return
                     if summary:
                         yield {"type": "compaction", "summary": summary, "auto": True}
                         continue
+                for event in self._end_steering():
+                    yield event
                 yield _error(exc)
                 yield {"type": "done", "stop_reason": "error"}
                 return
 
             if completion is None:
+                for event in self._end_steering():
+                    yield event
                 yield _error(ProviderError(
                     "provider stream ended without a completion", retryable=True
                 ))
@@ -257,14 +295,24 @@ class Agent:
                     continue
                 if self._steering:
                     continue
+                self._accepting_steering = False  # no await since the check above
                 yield {"type": "done", "stop_reason": completion.stop_reason}
                 return
 
+        # Steering accepted during the last step is recorded before the step-limit report.
+        for event in self._end_steering():
+            yield event
         yield {"type": "notice", "text": f"Stopped after {self.config.max_steps} steps."}
         async with aclosing(self._wrap_up()) as events:
             async for event in events:
                 yield event
         yield {"type": "done", "stop_reason": "max_steps"}
+
+    def _end_steering(self) -> list[Event]:
+        """The turn takes no more steering: record what was already accepted (the
+        model sees it on its next call) and refuse the rest."""
+        self._accepting_steering = False
+        return self._flush_steering()
 
     async def _wrap_up(self) -> AsyncIterator[Event]:
         """One last model call after the step limit, so the turn ends with a progress

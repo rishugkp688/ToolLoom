@@ -22,13 +22,19 @@ These protections are always on because they cost nothing in daily use:
 - **The web UI binds to `127.0.0.1` by default.** You can change the address with
   `--host`, `TOOLLOOM_HOST` or the `host` config setting. A non-loopback address
   produces a startup warning.
-- **Requests from other websites are refused.** The server checks the `Host` header
-  when bound to localhost (blocking DNS-rebinding attacks) and always checks the
-  `Origin` header when present, and requires `application/json` for POST, PUT and
+- **Requests from other websites are refused.** The server always checks the `Host`
+  header against an allow-list (blocking DNS-rebinding attacks): the loopback names,
+  the bound address (for `0.0.0.0`/`::`, the machine's name and addresses) and
+  `allowed_hosts` from the global config or `TOOLLOOM_ALLOWED_HOSTS`, never from a
+  project config. It checks the `Origin` header when present, and requires `application/json` for POST, PUT and
   PATCH requests.
 - **Workspace files can't script the UI.** The web UI serves workspace files (image
   previews) with a sandboxing `Content-Security-Policy`, so an `.svg` or `.html` from
-  a cloned repository can't run script on the UI's origin and drive the API.
+  a cloned repository can't run script on the UI's origin and drive the API. The UI
+  itself runs under a strict `Content-Security-Policy`.
+- **Chat can't load remote images.** Markdown images in replies, summaries and `.md`
+  previews render only from the UI's own origin or `data:`; others show as a link, so
+  injected text can't leak data through an image URL.
 - **API keys are hidden in provider errors** before they reach the screen or the
   transcript.
 - **Installed skills can't bring symlinks.** Installing a skill from a zip or a git
@@ -62,7 +68,10 @@ These protections are always on because they cost nothing in daily use:
 
 ## Options for more control
 
-- `toolloom --confirm` asks before every tool call except `read`.
+- `toolloom --confirm` asks before every tool call except `read`. It shows the full
+  code or arguments (control characters stripped) and defaults to No for `python`;
+  Ctrl-C at the prompt stops the turn. The terminal UI strips control characters
+  from everything it prints, so file contents can't inject terminal escapes.
 - Interfaces can pass an `approve` hook to `Runtime.open()` to implement their own
   policy, for example allowing only reads and edits inside the workspace.
 - For real isolation, run ToolLoom inside a container, VM or dev container, with only

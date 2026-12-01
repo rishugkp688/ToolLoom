@@ -2,7 +2,8 @@
 
 Runs execute in background tasks; the UI subscribes to ``/stream`` and can
 reconnect at any time (events are replayed from ``?after=<seq>``). Sending a
-message while a run is active steers it instead of starting a second one.
+message while a run is active steers it instead of starting a second one (or, if
+the run is already ending, starts the next one once it has finished).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import asyncio
 import base64
 import inspect
 import json
+import socket
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -29,13 +31,50 @@ from . import files
 
 STATIC = Path(__file__).with_name("static")
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+WILDCARD = ("0.0.0.0", "::", "")
+# The UI is all same-origin: no remote images (a prompt-injected reply could otherwise
+# leak data in an image URL), scripts, frames or connections.
+INDEX_CSP = (
+    "default-src 'self'; img-src 'self' data: blob:; connect-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'none'"
+)
 
 
 def _hostname(host_header: str) -> str:
     """The host part of a Host header: "localhost:8000" -> "localhost", "[::1]:80" -> "[::1]"."""
+    host_header = host_header.strip().lower()
     if host_header.startswith("["):
         return host_header.split("]", 1)[0] + "]"
     return host_header.rsplit(":", 1)[0]
+
+
+def _as_host(addr: str) -> str:
+    """An address as it appears in a Host header (IPv6 in brackets)."""
+    addr = addr.strip().lower()
+    return f"[{addr}]" if ":" in addr and not addr.startswith("[") else addr
+
+
+def allowed_hosts(config: Config) -> set[str]:
+    """Host header values this server answers to; any other may be DNS rebinding.
+
+    Loopback names always; the bound address; for a wildcard bind (0.0.0.0, ::) this
+    machine's name and addresses; plus `allowed_hosts` from the config (e.g. a name
+    a reverse proxy or the LAN's DNS uses)."""
+    hosts = {"127.0.0.1", "localhost", "[::1]"}
+    bind = (config.host or "").strip()
+    if bind in WILDCARD:
+        try:
+            name = socket.gethostname()
+            hosts.add(name.lower())
+            hosts.update(_as_host(str(info[4][0]).split("%", 1)[0])
+                         for info in socket.getaddrinfo(name, None))
+        except OSError:
+            pass
+    else:
+        hosts.add(_as_host(bind))
+    hosts.update(_as_host(str(h)) for h in getattr(config, "allowed_hosts", None) or [])
+    return hosts
 
 
 class RunState:
@@ -43,6 +82,7 @@ class RunState:
         self.events: list[dict[str, Any]] = []
         self.changed = asyncio.Condition()
         self.finished = False
+        self.subscribers = 0  # open /stream responses
 
     async def push(self, event: dict[str, Any]) -> None:
         event = {**event, "seq": len(self.events)}
@@ -55,6 +95,20 @@ class WebApp:
     def __init__(self, runtime: Runtime) -> None:
         self.runtime = runtime
         self.runs: dict[str, RunState] = {}
+        # A finished run's events stay this long after its last viewer left, for a
+        # client that reconnects (or attaches just after a quick run ended).
+        self.keep_finished = 60.0
+
+    def release(self, sid: str, state: RunState) -> None:
+        """Drop a finished run's event buffer once nobody has read it for a while."""
+        if not (state.finished and state.subscribers == 0):
+            return
+
+        def drop() -> None:
+            if self.runs.get(sid) is state and state.subscribers == 0:
+                del self.runs[sid]
+
+        asyncio.get_running_loop().call_later(self.keep_finished, drop)
 
     async def live(self, sid: str) -> AgentSession:
         try:
@@ -93,6 +147,7 @@ class WebApp:
                 state.finished = True
                 async with state.changed:
                     state.changed.notify_all()
+                self.release(live.id, state)
 
         live.task = asyncio.create_task(worker())
 
@@ -116,14 +171,14 @@ def create_app(
     app = FastAPI(title="ToolLoom", lifespan=lifespan)
     app.state.web = web
 
-    allowed_hosts = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+    app.state.allowed_hosts = allowed_hosts(cfg)
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
         # Blocks DNS-rebinding and cross-site requests from web pages you visit:
         # this server can run code, so only this origin may drive it.
         host = _hostname(request.headers.get("host") or "")
-        if host not in allowed_hosts and cfg.host in LOOPBACK:
+        if host not in request.app.state.allowed_hosts:
             return JSONResponse({"detail": "forbidden host"}, 403)
         origin = request.headers.get("origin")
         if origin and origin.split("://", 1)[-1] != request.headers.get("host"):
@@ -144,6 +199,7 @@ def create_app(
     async def get_config():
         return {
             "model": runtime.gateway.default_model,
+            "backends": runtime.gateway.backends(),  # [{name, type, default}]
             "effort": cfg.effort,
             "efforts": list(EFFORTS),
             "workspace": str(default_workspace),
@@ -155,7 +211,8 @@ def create_app(
         items = await runtime.gateway.list_models(refresh=refresh)
         return [
             {
-                "id": m.id,
+                # qualified, so a stored id keeps its meaning if the default backend changes
+                "id": runtime.gateway.qualify(m.id),
                 "provider": m.provider,
                 "context_window": m.context_window,
                 "label": m.label,
@@ -280,7 +337,7 @@ def create_app(
             target = folder / f"{stem}-{n}{suffix}"
             n += 1
         target.write_bytes(content)
-        return {"path": str(target.relative_to(live.workspace)), "size": len(content)}
+        return {"path": target.relative_to(live.workspace).as_posix(), "size": len(content)}
 
     # -- built-in tools (as reported by the workspace MCP server itself) ----------------
 
@@ -462,7 +519,10 @@ def create_app(
 
     @app.delete("/api/sessions/{sid}")
     async def delete(sid: str):
-        await runtime.delete_session(sid)
+        try:
+            await runtime.delete_session(sid)
+        except SessionBusy as exc:  # running in another process
+            raise HTTPException(409, str(exc)) from exc
         web.runs.pop(sid, None)
         return {"ok": True}
 
@@ -479,9 +539,16 @@ def create_app(
                 images.append(Image.from_file(files.inside(live.workspace, str(rel))))
             except (OSError, PermissionError, ValueError) as exc:
                 raise HTTPException(422, f"cannot attach {rel}: {exc}") from exc
-        if web.running(sid):
-            live.agent.steer(text, images)
-            return {"steered": True}
+        while live.running:
+            if live.agent.steer(text, images) is not False:  # None: an older core
+                return {"steered": True}
+            # The run is ending and won't read it: send it as the next turn instead,
+            # once this one has finished (then check again: another send may have won).
+            task = live.task
+            if task is not None and not task.done():
+                await asyncio.wait({task})
+        if live.external:  # another process claimed it meanwhile
+            raise HTTPException(409, "this session is running in another ToolLoom process")
         await web.start(live, text, images)
         return {"started": True}
 
@@ -493,17 +560,22 @@ def create_app(
 
         async def gen():
             index = max(after, 0)
-            while True:
-                while index < len(state.events):
-                    yield f"data: {json.dumps(state.events[index], default=str)}\n\n"
-                    index += 1
-                if state.finished:
-                    return
-                async with state.changed:
-                    try:
-                        await asyncio.wait_for(state.changed.wait(), 15)
-                    except TimeoutError:
-                        yield ": keep-alive\n\n"
+            state.subscribers += 1
+            try:
+                while True:
+                    while index < len(state.events):
+                        yield f"data: {json.dumps(state.events[index], default=str)}\n\n"
+                        index += 1
+                    if state.finished:
+                        return
+                    async with state.changed:
+                        try:
+                            await asyncio.wait_for(state.changed.wait(), 15)
+                        except TimeoutError:
+                            yield ": keep-alive\n\n"
+            finally:
+                state.subscribers -= 1
+                web.release(sid, state)
 
         return StreamingResponse(
             gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
@@ -524,7 +596,7 @@ def create_app(
         live = await web.writable(sid)
         live.set_model(model)
         await runtime.gateway.context_window(model)  # loads the model list for effort_info
-        return {"model": model, **live.effort_info()}
+        return {"model": model, "backend": runtime.gateway.backend(model), **live.effort_info()}
 
     @app.post("/api/sessions/{sid}/effort")
     async def set_effort(sid: str, request: Request):
@@ -554,7 +626,10 @@ def create_app(
 
     @app.get("/")
     async def index():
-        return FileResponse(STATIC / "index.html")
+        return FileResponse(STATIC / "index.html", headers={
+            "Content-Security-Policy": INDEX_CSP, "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        })
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app

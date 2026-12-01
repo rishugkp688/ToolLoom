@@ -11,7 +11,8 @@ ideas below, not in features.
 1. **Layers stay separate.** `toolloom/llm` (gateway) never imports from `core`,
    `tools` or `interfaces`. `core` never imports from `interfaces`. Wire formats
    (OpenAI/Anthropic/provider JSON) live only in the provider adapters
-   (`llm/openai.py`, `llm/anthropic.py`, `llm/commandcode.py`, one module per API).
+   (`llm/openai.py`, `llm/anthropic.py`, `llm/commandcode.py`, `llm/bedrock.py`, one
+   module per API).
 2. **MCP is the only tool path.** The agent loop calls tools exclusively through
    `ToolHub` → MCP `ClientSession.call_tool`. Built-in tools are an MCP server
    (`tools/builtin.py`). Never add a native/in-loop tool.

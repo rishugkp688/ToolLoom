@@ -5,7 +5,7 @@ import { get, post, del } from "./api.js";
 import { TurnView, userBubble, renderHistory } from "./transcript.js";
 import { Composer } from "./composer.js";
 import { Panel } from "./panel.js";
-import { openModelPicker, shortName, rememberModel } from "./models.js";
+import { openModelPicker, modelName, rememberModel, setBackends, backendOf, backendLabel, qualify, sameModel, migrateModelPrefs } from "./models.js";
 import { openSettings } from "./settings.js";
 import { openPalette } from "./palette.js";
 import { pickFolder, rememberWorkspace } from "./folder.js";
@@ -16,6 +16,18 @@ const SUGGESTIONS = [
   { icon: "flask", title: "Write tests", sub: "Cover the most important untested code", text: "Find the most important code that has no tests and write focused tests for it. Run them." },
   { icon: "wrench", title: "Build a tool", sub: "Write a reusable helper into the toolbox", text: "Write a reusable Python helper for this project and save it to .toolloom/tools/ so future sessions can import it." },
 ];
+
+// A user bubble waiting for the running turn to take it, and back.
+function markQueued(bubble) {
+  bubble.classList.add("pending-steer", "queued");
+  if (!bubble.querySelector(".queued-note")) {
+    bubble.querySelector(".msg-user-inner")?.append(h("div.queued-note", ico("clock", 12), h("span", { text: "Queued — delivered at the next step" })));
+  }
+}
+function unqueue(bubble) {
+  bubble.classList.remove("pending-steer", "queued");
+  bubble.querySelector(".queued-note")?.remove();
+}
 
 class App {
   constructor() {
@@ -50,8 +62,10 @@ class App {
     matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => this.setTheme(prefs.get("theme", "system"), false));
 
     this.config = await get("/api/config");
+    setBackends(this.config.backends);
+    migrateModelPrefs();
     this.draft = { workspace: prefs.get("recentWorkspaces", [])[0] || this.config.workspace, model: this.defaultModel(), effort: this.config.effort ?? null };
-    get("/api/models").then((m) => { this.models = m; this.paintEffort(); }).catch(() => toast("Could not load the model list", "warn"));
+    get("/api/models").then((m) => { this.models = m; this.paintTopbar(); }).catch(() => toast("Could not load the model list", "warn"));
     await this.loadSessions();
     const target = location.hash.slice(1) || prefs.get("lastSession");
     if (target && this.sessions.some((s) => s.id === target)) await this.openSession(target);
@@ -64,7 +78,7 @@ class App {
     applyWidth(mode);
   }
 
-  defaultModel() { return prefs.get("defaultModel", null) || this.config.model; }
+  defaultModel() { return qualify(prefs.get("defaultModel", null) || this.config.model); }
 
   // ------------------------------------------------------------ static chrome
 
@@ -226,7 +240,7 @@ class App {
   async deleteSession(s) {
     const ok = await confirmDialog({ title: "Delete session?", message: `“${s.title || "Untitled"}” will be deleted. Files in ${s.workspace} are not touched.`, confirm: "Delete", danger: true });
     if (!ok) return;
-    await del(`/api/sessions/${s.id}`);
+    try { await del(`/api/sessions/${s.id}`); } catch (err) { return toast(err.message, "error"); }
     if (this.session?.id === s.id) this.showDraft();
     toast("Session deleted");
     this.loadSessions();
@@ -294,6 +308,7 @@ class App {
 
   async openSession(id, { keepThread = false, quiet = false } = {}) {
     this.detach();
+    this.afterDone = null;
     let info;
     try { info = await get(`/api/sessions/${id}`); }
     catch (err) { toast(err.message, "error"); return; }
@@ -369,7 +384,11 @@ class App {
     const br = $("#tb-branch");
     br.hidden = !(s && s.git_branch);
     if (s && s.git_branch) br.replaceChildren(ico("gitBranch", 12), h("span", { text: s.git_branch }));
-    $("#model-pill").innerHTML = `<span>${shortName(this.currentModel())}</span>` + icon("chevronDown", 12);
+    const backend = this.session?.backend || backendOf(this.currentModel());
+    const pill = $("#model-pill");
+    pill.replaceChildren(h("span.backend-badge", { text: backend }), h("span", { text: modelName(this.currentModel(), this.models) }));
+    pill.insertAdjacentHTML("beforeend", icon("chevronDown", 12));
+    pill.title = `Model ${this.currentModel()}, served by ${backendLabel(backend)}. Click to change the model or backend.`;
     this.paintEffort();
     this.paintCtx();
     $("#composer-foot").textContent = "";
@@ -403,13 +422,18 @@ class App {
 
   pickModel(anchor, onSelect, selected) {
     if (!this.models.length) get("/api/models").then((m) => { this.models = m; });
-    openModelPicker(anchor, this.models, selected, onSelect);
+    const refresh = async () => {
+      this.models = await get("/api/models?refresh=true");  // re-ask every backend
+      this.paintTopbar();
+      return this.models;
+    };
+    openModelPicker(anchor, this.models, selected, onSelect, refresh);
   }
 
   // Levels the current model accepts (from the server), else every level.
   supportedEfforts() {
     if (Array.isArray(this.session?.efforts)) return this.session.efforts;
-    const model = this.models.find((m) => m.id === this.currentModel());
+    const model = this.models.find((m) => sameModel(m.id, this.currentModel()));
     if (Array.isArray(model?.efforts)) return model.efforts;
     return this.config.efforts || [];
   }
@@ -471,13 +495,15 @@ class App {
   async setModel(id) {
     rememberModel(id);
     if (this.session) {
-      try { await post(`/api/sessions/${this.session.id}/model`, { model: id }); } catch (err) { return toast(err.message, "error"); }
+      let res;
+      try { res = await post(`/api/sessions/${this.session.id}/model`, { model: id }); } catch (err) { return toast(err.message, "error"); }
       this.session.model = id;
+      this.session.backend = res.backend;
       const info = await get(`/api/sessions/${this.session.id}`);
       Object.assign(this.session, { context_window: info.context_window, efforts: info.efforts, effective_effort: info.effective_effort });
     } else this.draft.model = id;
     this.paintTopbar();
-    toast(`Model: ${shortName(id)}`);
+    toast(`Model: ${modelName(id, this.models)} · via ${backendLabel(backendOf(id))}`);
   }
 
   // ------------------------------------------------------------ running
@@ -496,7 +522,14 @@ class App {
       bubble.classList.add("pending-steer");
       this.thread.append(bubble);
       this.scrollBottom(true);
-      try { await post(`/api/sessions/${sid}/messages`, { text, images }); } catch (err) { bubble.remove(); toast(err.message, "error"); }
+      let res;
+      try { res = await post(`/api/sessions/${sid}/messages`, { text, images }); } catch (err) { bubble.remove(); toast(err.message, "error"); return; }
+      if (this.session?.id !== sid) return;
+      if (res.started) {
+        // The run was already ending, so the server ran this as the next turn: show it
+        // once the old run's stream has delivered its last events.
+        this.whenIdle(() => this.beginQueued(sid, bubble, text, images));
+      } else if (!this.es) this.attach(sid, this.seq);
       return;
     }
     this.thread.querySelector(".hero")?.remove();
@@ -504,7 +537,8 @@ class App {
       this.session.title = text.replace(/\s+/g, " ").slice(0, 80);
       this.paintTopbar();
     }
-    this.thread.append(userBubble(text, { images: this.imageUrls(sid, images), onEdit: (t) => { this.composer.value = t; this.composer.focus(); } }));
+    const bubble = userBubble(text, { images: this.imageUrls(sid, images), onEdit: (t) => { this.composer.value = t; this.composer.focus(); } });
+    this.thread.append(bubble);
     this.turn = new TurnView({ live: true, onRetry: () => this.send(text, images) });
     this.thread.append(this.turn.el);
     this.expectUserEcho = true;
@@ -512,12 +546,42 @@ class App {
     this.scrollBottom(true);
     try {
       const res = await post(`/api/sessions/${sid}/messages`, { text, images });
+      if (this.session?.id !== sid) return;
       if (res.started) { this.seq = 0; this.attach(sid, 0); }
+      else if (res.steered) {
+        // A run started elsewhere (another tab) meanwhile: the message is queued into it.
+        this.turn.el.remove();
+        this.turn = null;
+        this.expectUserEcho = false;
+        markQueued(bubble);
+        if (!this.es) { this.seq = 0; this.attach(sid, 0); }
+      }
     } catch (err) {
       this.turn.error(err.message);
       this.turn.finish({});
       this.setRunning(false);
     }
+  }
+
+  /** Run `fn` once the attached run's stream has ended (now, if none is attached). */
+  whenIdle(fn) {
+    if (this.running && this.es) this.afterDone = fn;
+    else fn();
+  }
+
+  /** A queued message the server started as a new turn: un-queue it, follow the run. */
+  beginQueued(sid, bubble, text, images) {
+    if (this.session?.id !== sid) return;
+    if (this.turn?.live) this.turn.finish({ showFooter: false });
+    unqueue(bubble);
+    this.thread.append(bubble);
+    this.turn = new TurnView({ live: true, onRetry: () => this.send(text, images) });
+    this.thread.append(this.turn.el);
+    this.expectUserEcho = true;
+    this.setRunning(true);
+    this.seq = 0;
+    this.attach(sid, 0);
+    this.scrollBottom(true);
   }
 
   /** Workspace-relative image paths → thumbnail sources served by the raw-file endpoint. */
@@ -537,6 +601,8 @@ class App {
     es.onerror = () => {
       es.close();
       if (this.es === es) this.es = null;
+      // A queued message already started the next run: the old stream is gone.
+      if (this.afterDone) { const next = this.afterDone; this.afterDone = null; return next(); }
       if (this.running && this.session?.id === sid) setTimeout(() => { if (this.running && this.session?.id === sid && !this.es) this.attach(sid, this.seq); }, 1200);
     };
     this.es = es;
@@ -544,15 +610,20 @@ class App {
 
   detach() { if (this.es) { this.es.close(); this.es = null; } }
 
+  pendingBubble(text) {
+    return [...this.thread.querySelectorAll(".pending-steer")].find((b) => b.dataset.text === text);
+  }
+
   onEvent(ev) {
     this.seq = ev.seq + 1;
-    if (!this.turn && ev.type !== "done") { this.turn = new TurnView({ live: true }); this.thread.append(this.turn.el); }
+    const opensTurn = ev.type === "user" && !ev.steered && !this.expectUserEcho;  // makes its own view
+    if (!this.turn && ev.type !== "done" && !opensTurn) { this.turn = new TurnView({ live: true }); this.thread.append(this.turn.el); }
     const t = this.turn;
     switch (ev.type) {
       case "user":
         if (ev.steered) {
-          const pending = [...this.thread.querySelectorAll(".pending-steer")].find((b) => b.dataset.text === ev.content);
-          if (pending) { pending.classList.remove("pending-steer", "queued"); pending.querySelector(".queued-note")?.remove(); this.thread.append(pending); }
+          const pending = this.pendingBubble(ev.content);
+          if (pending) { unqueue(pending); this.thread.append(pending); }
           else this.thread.append(userBubble(ev.content, { images: ev.images }));
           t.finish({ showFooter: false });
           this.turn = new TurnView({ live: true });
@@ -560,7 +631,10 @@ class App {
         } else if (this.expectUserEcho) {
           this.expectUserEcho = false;
         } else {
-          this.thread.append(userBubble(ev.content, { images: ev.images }));
+          const pending = this.pendingBubble(ev.content);  // a queued message run as a turn
+          if (pending) { unqueue(pending); this.thread.append(pending); }
+          else this.thread.append(userBubble(ev.content, { images: ev.images }));
+          if (this.turn?.live) this.turn.finish({ showFooter: false });
           this.turn = new TurnView({ live: true });
           this.thread.append(this.turn.el);
         }
@@ -598,6 +672,7 @@ class App {
         this.detach();
         this.notifyDone(ev.stop_reason);
         this.afterRun();
+        if (this.afterDone) { const next = this.afterDone; this.afterDone = null; next(); }
         break;
     }
     this.scrollBottom();

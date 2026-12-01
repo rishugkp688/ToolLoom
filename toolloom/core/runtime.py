@@ -99,7 +99,7 @@ class AgentSession:
 
     def set_model(self, model: str) -> None:
         self.agent.model = model
-        self.session.update_meta(model=model)
+        self.session.update_meta(model=self.runtime.gateway.qualify(model))
 
     def effort_info(self) -> dict[str, Any]:
         """The levels the current model accepts and the one actually sent."""
@@ -135,8 +135,9 @@ class AgentSession:
         if lock is None:
             raise SessionBusy(self.id)
         try:
-            if self.session.stale():
-                self.runtime.store.reload(self.session)
+            # Now that no other process can write it: catch up and close what a
+            # crashed run left open (a tool call without a result).
+            self.runtime.store.repair(self.session)
             async with aclosing(self.agent.run(text, images)) as events:
                 async for event in events:
                     yield event
@@ -149,8 +150,7 @@ class AgentSession:
         if lock is None:
             raise SessionBusy(self.id)
         try:
-            if self.session.stale():
-                self.runtime.store.reload(self.session)
+            self.runtime.store.repair(self.session)
             return await self.agent.compact(focus)
         finally:
             lock.release()
@@ -159,6 +159,7 @@ class AgentSession:
         return {
             **self.session.meta,
             "model": self.agent.model,
+            "backend": self.runtime.gateway.backend(self.agent.model),  # who serves it
             "effort": self.agent.effort,  # what the user chose
             **self.effort_info(),
             "running": self.running or self.external,
@@ -256,10 +257,10 @@ class Runtime:
             live = self.live.get(session_id)
             if live is None:
                 if session is None:
-                    # Running in another process: read it, but don't "repair" the
-                    # tool call it is in the middle of.
+                    # Only read it: it may be running in another process, in the
+                    # middle of a tool call. A turn repairs it under the session lock.
                     busy = self.store.busy(session_id)
-                    session = self.store.load(session_id, repair=not busy)
+                    session = self.store.load(session_id, repair=False)
                     if override_effort and not busy:
                         session.update_meta(effort=effort)
                 live = await self._open_session(session, model, approve)
@@ -404,9 +405,17 @@ class Runtime:
             if live:
                 await live.close()
                 if not live.session.messages:  # don't keep sessions nobody used
-                    self.store.delete(session_id)
+                    try:
+                        self.store.delete(session_id)
+                    except SessionBusy:  # another process has just started using it
+                        pass
 
     async def delete_session(self, session_id: str) -> None:
+        """Close and delete a session; a turn running in this process is stopped.
+        Raises SessionBusy, and changes nothing, while another process runs it."""
+        live = self.live.get(session_id)
+        if not (live and live.running) and self.store.busy(session_id):
+            raise SessionBusy(session_id)
         await self.close_session(session_id)
         self.store.delete(session_id)
 

@@ -17,6 +17,25 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   return defaultLink(tokens, idx, options, env, self);
 };
 
+// Images load only from this origin (or inline data:/blob:). Model text can be steered
+// by a prompt injection, and a remote image URL would send data out on render.
+export function safeImageSrc(src) {
+  try {
+    const url = new URL(src, location.href);
+    if (url.protocol === "data:") return /^data:image\//i.test(String(src).trim());
+    return url.origin === location.origin;  // also blob: URLs created by this page
+  } catch { return false; }
+}
+const defaultImage = md.renderer.rules.image;
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const token = tokens[idx];
+  const src = token.attrGet("src") || "";
+  if (safeImageSrc(src)) return defaultImage(tokens, idx, options, env, self);
+  const esc = md.utils.escapeHtml;
+  const alt = self.renderInlineAsText(token.children || [], options, env) || "image";
+  return `<a class="blocked-img" href="${esc(src)}" target="_blank" rel="noopener noreferrer" title="Remote image not loaded: ${esc(src)}">[${esc(alt)}]</a>`;
+};
+
 export function renderMarkdown(el, text) {
   el.innerHTML = md.render(text || "");
   for (const pre of el.querySelectorAll("pre")) {

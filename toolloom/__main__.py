@@ -17,7 +17,25 @@ from pathlib import Path
 from .llm.types import EFFORTS
 
 
+def _utf8_output() -> None:
+    """Windows gives piped or redirected output the ANSI code page (cp1252), which
+    can't encode the symbols the CLI prints (or most model replies): write UTF-8 there,
+    and never fail on a character the console can't show."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if encoding == "utf8":
+            continue
+        try:
+            if stream.isatty():
+                stream.reconfigure(errors="replace")  # type: ignore[union-attr]
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_output()
     parser = argparse.ArgumentParser(
         prog="toolloom", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -33,6 +51,11 @@ def main(argv: list[str] | None = None) -> int:
         help="workspace folder (default: current directory)",
     )
     parser.add_argument("-m", "--model", help="model id, or provider:model")
+    parser.add_argument(
+        "-b",
+        "--backend",
+        help="backend (provider) for model ids given without one, e.g. bedrock or commandcode",
+    )
     parser.add_argument(
         "-e",
         "--effort",
@@ -73,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         for noisy in ("mcp", "httpx", "mcp.server.lowlevel.server"):
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    from .config import load_config
+    from .config import load_config, select_backend
 
     workspace = (args.workspace or Path.cwd()).expanduser().resolve()
 
@@ -84,6 +107,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     config = load_config(workspace)
+    if args.backend:
+        if args.backend not in config.providers:
+            parser.error(f"unknown backend {args.backend!r}; configured: "
+                         + ", ".join(sorted(config.providers)))
+        select_backend(config, args.backend)  # the same model rule as TOOLLOOM_PROVIDER
 
     if args.command == "agent-server":
         from .interfaces.mcp_agent import run_agent_server

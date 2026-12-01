@@ -13,9 +13,19 @@ from typing import Any
 
 from .anthropic import AnthropicProvider
 from .base import Provider
+from .bedrock import BedrockProvider
 from .commandcode import CommandCodeProvider
 from .openai import OpenAIProvider
-from .types import EFFORTS, Message, ModelCaps, ModelInfo, ProviderError, StreamEvent, ToolSpec
+from .types import (
+    EFFORTS,
+    Completion,
+    Message,
+    ModelCaps,
+    ModelInfo,
+    ProviderError,
+    StreamEvent,
+    ToolSpec,
+)
 
 DEFAULT_CONTEXT_WINDOW = 128_000
 
@@ -26,6 +36,7 @@ PROVIDER_TYPES = {
     "openai": OpenAIProvider,
     "anthropic": AnthropicProvider,
     "commandcode": CommandCodeProvider,
+    "bedrock": BedrockProvider,
 }
 
 
@@ -39,7 +50,10 @@ def build_provider(name: str, spec: dict[str, Any]) -> Provider:
     kwargs: dict[str, Any] = {"headers": spec.get("headers")}
     if "efforts" in spec:  # the levels this provider's models accept, overriding the adapter
         kwargs["efforts"] = list(spec["efforts"] or [])
-    return PROVIDER_TYPES[kind](
+    cls = PROVIDER_TYPES[kind]
+    if hasattr(cls, "from_spec"):  # adapters configured by more than a URL and a key
+        return cls.from_spec(name, spec, **kwargs)
+    return cls(
         name=name, base_url=spec["base_url"], api_key=api_key, **kwargs
     )
 
@@ -91,10 +105,28 @@ class Gateway:
         if not isinstance(provider, CommandCodeProvider):
             effort = _caps(provider, model_id).clamp(effort)
         kwargs: dict[str, Any] = {"effort": effort} if effort else {}  # old adapters lack it
-        return provider.stream(
+        events = provider.stream(
             model=model_id, system=system, messages=messages, tools=tools,
             max_tokens=max_tokens, **kwargs,
         )
+        return _attribute(events, self.backend(model))
+
+    def backend(self, ref: str | None) -> str:
+        """The name of the backend (configured provider) that serves `ref`."""
+        return self._key(ref).partition(":")[0]
+
+    def qualify(self, ref: str | None) -> str:
+        """`ref` as "<backend>:<model>", so it means the same model whatever the default
+        backend is later."""
+        return self._key(ref)
+
+    def backends(self) -> list[dict[str, Any]]:
+        kinds = {cls: kind for kind, cls in PROVIDER_TYPES.items()}
+        return [
+            {"name": name, "type": kinds.get(type(p), type(p).__name__),
+             "default": name == self.default_provider}
+            for name, p in self.providers.items()
+        ]
 
     def capabilities(self, ref: str | None) -> ModelCaps:
         provider, model_id = self.resolve(ref)
@@ -130,6 +162,11 @@ class Gateway:
             if m.id == model_id and m.context_window:
                 self._windows[key] = m.context_window
                 return m.context_window
+        known = getattr(provider, "context_window", None)  # optional: what the adapter knows
+        window = known(model_id) if callable(known) else None
+        if isinstance(window, int) and window > 0:
+            self._windows[key] = window
+            return window
         return DEFAULT_CONTEXT_WINDOW
 
     async def aclose(self) -> None:
@@ -137,6 +174,21 @@ class Gateway:
             close = getattr(p, "aclose", None)
             if close:
                 await close()
+
+
+async def _attribute(
+    events: AsyncIterator[StreamEvent], backend: str
+) -> AsyncIterator[StreamEvent]:
+    """Stamp the final message with the backend that produced it."""
+    try:
+        async for event in events:
+            if isinstance(event, Completion):
+                event.message.provider = backend
+            yield event
+    finally:
+        close = getattr(events, "aclose", None)
+        if close:  # a stopped turn must close the adapter's stream (and its connection)
+            await close()
 
 
 def _caps(provider: Provider, model: str) -> ModelCaps:

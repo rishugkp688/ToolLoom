@@ -51,7 +51,7 @@ def list_files(root: Path, rel: str = "") -> list[dict[str, Any]]:
             size = entry.stat().st_size if entry.is_file() else None
         except OSError:
             size = None
-        out.append({"name": entry.name, "path": str(entry.relative_to(root.resolve())),
+        out.append({"name": entry.name, "path": entry.relative_to(root.resolve()).as_posix(),
                     "dir": entry.is_dir(), "size": size})
     return out
 
@@ -124,13 +124,24 @@ def search_files(root: Path, query: str, limit: int = 40) -> list[str]:
     return [p for _, p in scored[:limit]]
 
 
-def _git(root: Path, *args: str) -> str | None:
+# Workspaces can be cloned from anywhere: never let repo config run a program from
+# these read-only queries (fsmonitor hooks, external diff tools, textconv filters, pagers).
+_GIT_SAFE = ("-c", "core.fsmonitor=", "-c", "diff.external=", "-c", "core.pager=cat",
+             "--no-pager", "--no-optional-locks", "--literal-pathspecs")
+
+
+def _git_bytes(root: Path, *args: str) -> bytes | None:
     try:
-        out = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
-                             timeout=10, errors="replace")
+        out = subprocess.run(["git", *_GIT_SAFE, *args], cwd=root, capture_output=True,
+                             timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return out.stdout if out.returncode == 0 else None
+
+
+def _git(root: Path, *args: str) -> str | None:
+    out = _git_bytes(root, *args)
+    return None if out is None else out.decode("utf-8", "replace")
 
 
 def git_branch(root: Path) -> str | None:
@@ -144,36 +155,64 @@ def git_branch(root: Path) -> str | None:
     return text[:8]
 
 
+def _status_entries(raw: bytes) -> list[tuple[str, str]]:
+    """Parse `git status --porcelain=v1 -z`: [(XY, repo-relative path)]. A rename or
+    copy is "XY new\\0old\\0"; the new path is the one kept."""
+    fields = raw.split(b"\0")
+    out: list[tuple[str, str]] = []
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if len(field) < 4:
+            continue
+        code = field[:2].decode("ascii", "replace")
+        out.append((code, field[3:].decode("utf-8", "replace")))
+        if "R" in code or "C" in code:
+            i += 1  # skip the original path
+    return out
+
+
+def _untracked_diff(root: Path, rel: str) -> str:
+    """An all-added diff of an untracked file, read only inside the workspace."""
+    try:
+        if (root / rel).is_symlink():
+            return ""
+        target = inside(root, rel)  # also refuses a path through a symlinked folder
+        if not target.is_file() or target.stat().st_size >= 200_000:
+            return ""
+        raw = target.read_bytes()
+    except (OSError, PermissionError, ValueError):
+        return ""
+    if not raw or b"\x00" in raw[:8192]:
+        return ""
+    lines = raw.decode("utf-8", "replace").splitlines()
+    return (f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n"
+            + "".join(f"+{x}\n" for x in lines))
+
+
 def git_changes(root: Path, max_bytes: int = 400_000) -> dict[str, Any]:
-    if _git(root, "rev-parse", "--is-inside-work-tree") is None:
+    """Uncommitted changes under the workspace, which may be a subfolder of a repo.
+    Paths are workspace-relative."""
+    prefix = _git(root, "rev-parse", "--show-prefix")
+    if prefix is None:
         return {"git": False, "files": []}
-    status = _git(root, "status", "--porcelain=v1", "-uall") or ""
+    prefix = prefix.strip()  # "sub/dir/" when the workspace is inside the repo
+    status = _git_bytes(root, "status", "--porcelain=v1", "-z", "-uall", "--", ".") or b""
     files = []
-    for line in status.splitlines():
-        if len(line) < 4:
+    for code, repo_path in _status_entries(status):
+        if prefix and not repo_path.startswith(prefix):
             continue
-        code, path = line[:2], line[3:]
-        if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        path = path.strip('"')
-        if code.strip() == "??":
-            diff = ""
-            target = root / path
-            try:
-                small = target.is_file() and target.stat().st_size < 200_000
-                raw = target.read_bytes() if small else b""
-                if raw and b"\x00" not in raw[:8192]:
-                    lines = raw.decode("utf-8", "replace").splitlines()
-                    diff = (f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
-                            + "".join(f"+{x}\n" for x in lines))
-            except OSError:
-                pass
-            files.append({"path": path, "status": "added", "diff": diff})
+        path = repo_path[len(prefix):]
+        if code == "??":
+            files.append({"path": path, "status": "added", "diff": _untracked_diff(root, path)})
             continue
-        diff = _git(root, "diff", "HEAD", "--", path) or ""
+        diff = _git(root, "diff", "--no-ext-diff", "--no-textconv", "--relative", "HEAD",
+                    "--", path) or ""
         if len(diff) > max_bytes:
             diff = diff[:max_bytes] + "\n[diff truncated]"
         kind = {"M": "modified", "A": "added", "D": "deleted", "R": "renamed"}.get(
             code.strip()[:1], "modified")
         files.append({"path": path, "status": kind, "diff": diff})
-    return {"git": True, "branch": git_branch(root), "files": files}
+    branch = git_branch(root) or (_git(root, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    return {"git": True, "branch": branch or None, "files": files}

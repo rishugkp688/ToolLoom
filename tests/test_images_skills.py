@@ -219,7 +219,7 @@ async def test_code_mode_images_can_be_shown(make_runtime, workspace):
 def test_web_send_attaches_images(make_runtime, workspace):
     (workspace / "shot.png").write_bytes(PNG)
     rt = make_runtime(["got it"], servers=[])
-    with TestClient(create_app(runtime=rt)) as client:
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
         sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
         r = client.post(f"/api/sessions/{sid}/messages",
                         json={"text": "see this", "images": ["../outside.png"]})

@@ -117,16 +117,23 @@ class ContextManager:
         limit = self.config.max_tool_output_chars
         if len(text) <= limit:
             return text
-        folder = self.session.workspace / ".toolloom" / "outputs"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{self.session.id}-{len(self.session.messages)}-{_safe(call_id)}.txt"
-        path.write_text(text, encoding="utf-8")
         head, tail = text[: int(limit * 0.6)], text[-int(limit * 0.3) :]
         lines = text.count("\n") + 1
+        folder = self.session.workspace / ".toolloom" / "outputs"
+        path = folder / f"{self.session.id}-{len(self.session.messages)}-{_safe(call_id)}.txt"
         try:
-            shown = path.relative_to(self.session.workspace)
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:  # read-only, disk full, path too long: truncate inline
+            return (
+                f"{head}\n\n[... {len(text) - len(head) - len(tail)} characters omitted "
+                f"({len(text)} chars, {lines} lines). The full output could not be saved "
+                f"({type(exc).__name__}: {exc}).]\n\n{tail}"
+            )
+        try:
+            shown = path.relative_to(self.session.workspace).as_posix()
         except ValueError:
-            shown = path
+            shown = str(path)
         return (
             f"{head}\n\n[... {len(text) - len(head) - len(tail)} characters omitted. The full "
             f"output ({len(text)} chars, {lines} lines) is saved at {shown} — page through it "

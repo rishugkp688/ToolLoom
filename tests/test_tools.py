@@ -10,7 +10,7 @@ from toolloom.tools.builtin import create_server
 from toolloom.tools.hub import ServerSpec, ToolHub
 from toolloom.tools.kernel import Kernel
 
-from .conftest import calc_server
+from .conftest import calc_server, gone, read_pid, sleep_cmd
 
 
 async def make_hub(workspace):
@@ -216,26 +216,21 @@ async def test_stdio_mcp_server_connection(workspace, tmp_path):
 async def test_sh_timeout_returns_partial_output_and_kills_the_tree(workspace):
     """A sh() timeout (or the kernel being killed) stops the command and everything it
     started; sh() returns a failed result with the output so far instead of raising."""
-    import subprocess
-
-    def alive(tag: str) -> bool:
-        return subprocess.run(["pgrep", "-f", tag], capture_output=True).returncode == 0
-
+    first, second = workspace / "first.pid", workspace / "second.pid"
     k = Kernel(workspace)
     try:
-        out, failed = await k.execute(
-            "r = sh('echo partial; sleep 7.31; echo late', timeout=1)\nprint(r.ok)"
-        )
+        command = "echo partial&& " + sleep_cmd(7.31, first) + "&& echo late"
+        out, failed = await k.execute(f"r = sh({command!r}, timeout=1)\nprint(r.ok)")
         assert not failed
         assert "partial" in out and "timed out after 1s" in out and "late" not in out
         assert out.strip().endswith("False")
-        await asyncio.sleep(0.2)
-        assert not alive("sleep 7.31")
+        assert await gone(await read_pid(first))
 
-        out, failed = await k.execute("sh('sleep 7.32; echo x')", timeout=1)
+        command = sleep_cmd(7.32, second) + "&& echo x"
+        out, failed = await k.execute(f"sh({command!r})", timeout=1)
         assert failed and "timed out" in out
-        await asyncio.sleep(0.2)
-        assert not alive("sleep 7.32")  # killed with the kernel, though in its own group
+        # killed with the kernel, though in its own group
+        assert await gone(await read_pid(second))
         assert not list(k._tmp.glob("sh-*"))
     finally:
         await k.close()
