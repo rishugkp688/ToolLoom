@@ -1,4 +1,4 @@
-"""Fixes from the review of the LLM layer, config and certificates. Offline."""
+"""Fixes from the review of the LLM layer and config. Offline."""
 
 from __future__ import annotations
 

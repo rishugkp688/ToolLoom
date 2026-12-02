@@ -40,7 +40,10 @@ def discover_skills(dirs: list[Path]) -> list[Skill]:
         if not root.is_dir():
             continue
         for skill_md in sorted(root.glob("*/SKILL.md")):
-            meta = _frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+            try:
+                meta = _frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+            except OSError:  # a folder by that name, or locked: a skill must not stop a turn
+                continue
             name = meta.get("name") or skill_md.parent.name
             if name not in found:
                 found[name] = Skill(name, meta.get("description", ""), skill_md.resolve())
@@ -48,6 +51,7 @@ def discover_skills(dirs: list[Path]) -> list[Skill]:
 
 
 def _frontmatter(text: str) -> dict[str, str]:
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n")  # Notepad's BOM, CRLF files
     match = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
     if not match:
         return {}
@@ -77,8 +81,10 @@ def discover_toolbox(dirs: list[Path]) -> list[tuple[str, str, Path]]:
                 continue
             try:
                 doc = ast.get_docstring(ast.parse(path.read_text(encoding="utf-8"))) or ""
-            except (SyntaxError, UnicodeDecodeError):
+            except (SyntaxError, UnicodeDecodeError, ValueError):
                 doc = "(module has a syntax error)"
+            except OSError:
+                continue
             found[path.stem] = (path.stem, doc.strip().splitlines()[0] if doc else "", path)
     return list(found.values())
 
@@ -90,7 +96,10 @@ def project_instructions(workspace: Path, home: Path) -> list[tuple[Path, str]]:
     for path in candidates:
         if path.is_file() and path.resolve() not in seen:
             seen.add(path.resolve())
-            text = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:  # locked or unreadable right now
+                continue
             if len(text) > MAX_INSTRUCTION_CHARS:
                 text = text[:MAX_INSTRUCTION_CHARS] + "\n[... truncated]"
             out.append((path, text))

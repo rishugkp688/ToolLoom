@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 import os
 import re
+import time
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from .render import describe_call, preview
 
 DEFAULT_MAX_DEPTH = 2
 MAX_LIVE = 8  # idle subagent sessions kept warm (their kernel state survives)
+IDLE_SECONDS = 900.0  # an idle session is closed (its kernel ended) after this long
 MAX_COMMANDS = 20  # python runs listed in a report (the transcript has all)
 MAX_SCAN = 20_000  # files compared before/after a run to find changes made from python
 SKIP_DIRS = {
@@ -61,8 +63,9 @@ continue the same session (it keeps its history and kernel state). `delegate_par
 runs independent tasks at once. Use `transcript` to check the evidence behind a report.
 A failed delegation is an error result whose error.hint says what to fix before retrying.
 Status "blocked" means the agent finished but says the goal wasn't met; `blocker` says why.
-Parallel delegations in one folder can edit the same files; give them separate
-folders or keep them read-only."""
+Parallel delegations may share a folder only if they edit different files; nothing
+stops two of them editing the same file. Idle sessions are closed after a while
+(their kernel state goes; the history stays, so session_id still resumes them)."""
 
 
 def _depth() -> int:
@@ -70,6 +73,14 @@ def _depth() -> int:
         return int(os.environ.get("TOOLLOOM_DEPTH", "0"))
     except ValueError:
         return 0
+
+
+def _idle_seconds() -> float:
+    try:
+        value = float(os.environ.get("TOOLLOOM_SUBAGENT_IDLE", str(IDLE_SECONDS)))
+    except ValueError:
+        return IDLE_SECONDS
+    return value if value > 0 else IDLE_SECONDS  # 0 or less would close every session
 
 
 def _max_depth() -> int:
@@ -93,10 +104,12 @@ def _caller_workspace(ctx: Context) -> Path | None:
     return path.resolve() if path.is_absolute() and path.is_dir() else None
 
 
-def _snapshot(root: Path) -> dict[str, int] | None:
+def _snapshot(root: Path, skip: Path | None = None) -> dict[str, int] | None:
     """{relative path: mtime_ns} for the workspace, or None if it has too many files to
-    compare (then only write/edit calls are reported)."""
+    compare (then only write/edit calls are reported). `skip`: a folder left out
+    (ToolLoom's home, when it is inside the workspace)."""
     out: dict[str, int] = {}
+    skip_path = os.path.normcase(str(skip)) if skip else None
     stack = [root]
     while stack:
         folder = stack.pop()
@@ -107,7 +120,8 @@ def _snapshot(root: Path) -> dict[str, int] | None:
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name not in SKIP_DIRS:
+                    if entry.name not in SKIP_DIRS and (
+                            os.path.normcase(entry.path) != skip_path):
                         stack.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=False):
                     rel = os.path.relpath(entry.path, root).replace(os.sep, "/")
@@ -130,14 +144,34 @@ def _diff(before: dict[str, int] | None, after: dict[str, int] | None) -> tuple[
 @dataclasses.dataclass(eq=False)
 class _Run:
     """One delegation in progress: the files it changed, and the delegations that ran
-    at the same time (a folder diff alone can't tell their changes apart)."""
+    at the same time (a folder diff alone can't tell their changes apart).
 
+    Claims are made as the run goes: write/edit calls, and after each python call the
+    files its kernel saw that cell change. So a delegation that finishes first doesn't
+    take files a peer in the same folder wrote from python. While a peer's python call
+    is still running (`busy`), its changes aren't reported yet, so a run finishing then
+    takes only the files it claimed itself. What remains (changes made by sh(), bg() or
+    scripts in a shared folder) is left to the folder diff."""
+
+    root: str
     claims: set[str] = dataclasses.field(default_factory=set)
     peers: list[_Run] = dataclasses.field(default_factory=list)
+    busy: bool = False
 
 
 def _absolute(path: str, workspace: Path) -> str:
-    return os.path.normpath(workspace / Path(path).expanduser())
+    return os.path.normcase(os.path.normpath(workspace / Path(path).expanduser()))
+
+
+def _claimed(path: str, claims: set[str]) -> bool:
+    """Is `path` (absolute, normalised) claimed, itself or through a removed folder?"""
+    while True:
+        if path in claims:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
 
 
 def _shown_path(path: str, workspace: Path) -> str:
@@ -312,6 +346,22 @@ def _report(out: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _start_failure(exc: Exception) -> dict[str, Any]:
+    """The outcome of a delegation that could not start (bad request, depth limit...),
+    with the same fields as any other outcome."""
+    return {
+        "status": "failed", "stop_reason": "error", "blocker": None,
+        "session_id": None, "report": "", "files_changed": [],
+        "files_deleted": [], "commands": [], "work": None,
+        "error": _error("start", "invalid_request", str(exc), "Fix the request and retry."),
+    }
+
+
+def _start_report(out: dict[str, Any]) -> str:
+    err = out["error"]
+    return f"failed to start: {err['message']}\nnext step: {err['hint']}"
+
+
 def _result(out: dict[str, Any]) -> types.CallToolResult:
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=_report(out))],
@@ -369,18 +419,35 @@ def create_agent_server(
         "workspace_dir values resolve against it).",
     )
     active: list[_Run] = []  # delegations in progress, to keep their file changes apart
-    used: dict[str, int] = {}  # session id -> last-use tick, to evict idle sessions
-    tick = 0
+    used: dict[str, float] = {}  # session id -> last use (monotonic), to evict idle ones
+    timers: set[asyncio.Task] = set()
 
     async def evict() -> None:
         # Only sessions a delegation has used: one that's still being opened isn't in
-        # `used` yet, and closing it would leave that delegation without tools.
+        # `used` yet, and closing it would leave that delegation without tools. Close
+        # the oldest past MAX_LIVE, and any idle past the idle limit: each holds a
+        # kernel process (which on Windows also locks its folder).
         idle = [s for s in runtime.live.values()
                 if s.id in used and (s.task is None or s.task.done())]
         idle.sort(key=lambda s: used.get(s.id, 0))
-        for live in idle[: max(0, len(runtime.live) - MAX_LIVE)]:
-            used.pop(live.id, None)
-            await runtime.close_session(live.id)
+        excess = max(0, len(runtime.live) - MAX_LIVE)
+        cutoff = time.monotonic() - _idle_seconds()
+        for i, live in enumerate(idle):
+            if live.task is not None and not live.task.done():
+                continue  # a delegation picked it up while an earlier one closed
+            if i < excess or used.get(live.id, 0) <= cutoff:
+                used.pop(live.id, None)
+                await runtime.close_session(live.id)
+
+    def fire_evict() -> None:
+        task = asyncio.ensure_future(evict())
+        timers.add(task)  # keep a reference until it finishes
+        task.add_done_callback(timers.discard)
+
+    def schedule_evict() -> None:
+        # A timer, not a sleeping task: nothing is left pending when the server stops.
+        asyncio.get_running_loop().call_later(_idle_seconds() + 1, fire_evict)
+
 
     async def run_one(
         task: str,
@@ -392,11 +459,12 @@ def create_agent_server(
         effort: str | None = None,
         label: str = "",
     ) -> dict[str, Any]:
-        nonlocal tick
         if depth >= max_depth:
             raise ValueError(
                 f"subagent depth limit reached ({depth}/{max_depth}); do the task yourself"
             )
+        if not task.strip():
+            raise ValueError("task is empty: describe what the subagent should do")
         set_effort = bool(effort and effort.strip())  # "default" resets to the provider's
         effort = check_effort(effort)  # reject a bad level before opening a session
         live = runtime.live.get(session_id) if session_id else None
@@ -430,8 +498,7 @@ def create_agent_server(
             live.set_effort(effort)
         base = runtime.config.agent
         live.agent.config = dataclasses.replace(base, max_steps=max_steps or base.max_steps)
-        tick += 1
-        used[live.id] = tick
+        used[live.id] = time.monotonic()
 
         final, stop = "", "error"
         writes: dict[str, str] = {}
@@ -442,19 +509,24 @@ def create_agent_server(
             "error": None,
         }
         live.task = asyncio.current_task()
-        me = _Run()
+        me = _Run(root=_absolute(".", live.workspace))
+        live.kernel.take_touched()  # forget what earlier turns of this session changed
+        wrap_up = False  # past the step limit: the last model call is a report, not a step
         for other in active:
             other.peers.append(me)
             me.peers.append(other)
         active.append(me)
         before: dict[str, int] | None = None
         try:
-            before = await asyncio.to_thread(_snapshot, live.workspace)
+            before = await asyncio.to_thread(_snapshot, live.workspace, runtime.config.home)
             async with aclosing(live.run(task)) as events:
                 async for ev in events:
                     kind = ev["type"]
-                    if kind == "assistant":
-                        stats["steps"] += 1
+                    if kind == "notice" and ev.get("step_limit"):
+                        wrap_up = True
+                    elif kind == "assistant":
+                        if not wrap_up:
+                            stats["steps"] += 1
                         msg = ev["message"]
                         usage = msg.get("usage") or {}
                         stats["input_tokens"] += sum(
@@ -475,6 +547,7 @@ def create_agent_server(
                                 "summary": describe_call("python", args),
                                 "ok": False,
                             }
+                            me.busy = True  # tools run one at a time, after this event
                         await ctx.report_progress(
                             stats["tool_calls"],
                             message=f"{label}{ev['name']}: {describe_call(ev['name'], args)}"[:200],
@@ -484,6 +557,10 @@ def create_agent_server(
                         if (run := runs.pop(ev["id"], None)) is not None:
                             run["ok"] = not ev["is_error"]
                             stats["commands"].append(run)
+                            me.busy = False
+                            me.claims |= {
+                                _absolute(p, live.workspace) for p in live.kernel.take_touched()
+                            }
                         if ev["is_error"]:
                             stats["tool_errors"] += 1
                         elif path is not None:
@@ -512,15 +589,29 @@ def create_agent_server(
         finally:
             live.agent.config = base
             live.task = None
-            used[live.id] = tick
+            me.busy = False
+            used[live.id] = time.monotonic()
             active.remove(me)
             await evict()
+            schedule_evict()
         # Files changed by any means (python, sh(), a script), not only write/edit,
-        # minus what delegations running at the same time claimed as theirs.
-        changed, deleted = _diff(before, await asyncio.to_thread(_snapshot, live.workspace))
-        theirs = set().union(*(p.claims for p in me.peers)) - me.claims
-        changed = {p for p in changed if _absolute(p, live.workspace) not in theirs}
-        deleted = {p for p in deleted if _absolute(p, live.workspace) not in theirs}
+        # minus what delegations running at the same time claimed as theirs. A peer
+        # in the same folder that is mid python call hasn't claimed its files yet: then
+        # keep only what this run claimed itself.
+        me.claims |= {_absolute(p, live.workspace) for p in live.kernel.take_touched()}
+        after = await asyncio.to_thread(_snapshot, live.workspace, runtime.config.home)
+        changed, deleted = _diff(before, after)
+        theirs = set().union(*(p.claims for p in me.peers))
+        pending = any(p.busy and p.root == me.root for p in me.peers)
+
+        def keep(rel: str) -> bool:
+            path = _absolute(rel, live.workspace)
+            if _claimed(path, me.claims):
+                return True
+            return not pending and not _claimed(path, theirs)
+
+        changed = {p for p in changed if keep(p)}
+        deleted = {p for p in deleted if keep(p)}
         me.claims |= {_absolute(p, live.workspace) for p in changed | deleted}
         stats["files"] = (stats["files"] | changed) - deleted
         stats["deleted"] = deleted
@@ -543,7 +634,9 @@ def create_agent_server(
         blocked), session_id, report, files_changed, commands (each
         python run with its call_id and ok flag), work counts, and on failure error
         {stage, provider, model, code, http_status, retryable, message, hint}. A failed
-        delegation is an error result; follow error.hint before retrying.
+        delegation (including one that could not start, e.g. a bad workspace_dir or
+        session_id) is an error result with that outcome; follow error.hint before
+        retrying.
 
         task: a self-contained brief (goal, files, constraints, how to verify, what to report).
         session_id: continue an earlier delegation instead of starting fresh.
@@ -555,9 +648,16 @@ def create_agent_server(
         effort: reasoning effort, one of low, medium, high, xhigh, max, or "default"
           (kept for later turns of the session). Lower is cheaper and faster.
         """
-        return _result(
-            await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps, effort)
-        )
+        try:
+            out = await run_one(task, ctx, session_id, workspace_dir, model_id, max_steps, effort)
+        except Exception as exc:  # noqa: BLE001 - the same outcome delegate_parallel gives
+            out = _start_failure(exc)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=_start_report(out))],
+                structuredContent=out,
+                isError=True,
+            )
+        return _result(out)
 
     @server.tool()
     async def delegate_parallel(
@@ -593,14 +693,8 @@ def create_agent_server(
             if isinstance(res, BaseException):
                 if not isinstance(res, Exception):
                     raise res
-                res = {
-                    "status": "failed", "stop_reason": "error", "blocker": None,
-                    "session_id": None, "report": "", "files_changed": [],
-                    "files_deleted": [], "commands": [], "work": None,
-                    "error": _error("start", "invalid_request", str(res),
-                                    "Fix the request and retry."),
-                }
-                text = f"failed to start: {res['error']['message']}"
+                res = _start_failure(res)
+                text = _start_report(res)
             else:
                 text = _report(res)
             outcomes.append(res)
@@ -630,9 +724,12 @@ def run_agent_server(config, workspace: Path, model: str | None = None) -> None:
     depth, max_depth = _depth(), _max_depth()
     os.environ["TOOLLOOM_DEPTH"] = str(depth + 1)  # inherited by kernels and MCP servers
     config.agent.auto_title = False  # titles come from the task text; save the calls
+    try:
+        runtime = Runtime(config)
+    except ValueError as exc:  # e.g. a default provider that isn't configured
+        raise SystemExit(f"toolloom agent-server: {exc}") from exc
 
     async def main() -> None:
-        runtime = Runtime(config)
         server = create_agent_server(
             runtime, workspace, model=model, depth=depth, max_depth=max_depth
         )

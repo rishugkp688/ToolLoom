@@ -55,6 +55,7 @@ keeps its value, so an earlier file, or the shell, wins.
 | `max_output_tokens` | per model | Output token limit per model call. Unset: 32000 for Claude 3.7 and later and for other `/messages` models, 8192 for Claude 3.5, 4096 for older Claude; on Bedrock Converse 8192 (2048 for Llama); OpenAI-compatible endpoints get none, so they decide |
 | `effort` | provider default | Reasoning effort for new sessions: `low`, `medium`, `high`, `xhigh` or `max` (see below) |
 | `python` | this interpreter | Python executable for the kernel, e.g. a project's `.venv/bin/python` (any Python 3.11+; it needs no packages) |
+| `checkpoints` | `true` | Snapshot the workspace before and after each turn, so `/undo` and `/rewind` can put files back (needs `git`; see [Undo and rewind](architecture.md#undo-and-rewind)) |
 | `system_prompt_extra` | none | Text appended to the system prompt |
 | `host`, `port` | `127.0.0.1`, `8000` | Where `toolloom web` listens |
 | `allowed_hosts` | none | Extra `Host` names the web UI accepts (e.g. a LAN name). Global config only |
@@ -196,6 +197,7 @@ an existing block (the web UI's Settings can import one).
 | `transport` (or `type`) | `"sse"` for legacy SSE servers; inferred when the URL ends in `/sse` |
 | `mode` | `"code"` (default): Python functions in the kernel. `"direct"`: model tools named `server__tool` |
 | `timeout` | Seconds per call (default 300; `0` for no limit) |
+| `startup_timeout` | Seconds to start and list tools before the server counts as failed (default 30) |
 | `disabled` | `true` skips the server |
 
 Use `code` mode unless a server's tools need to be called one at a time by the model.
@@ -237,6 +239,7 @@ The `context` object tunes [context management](architecture.md#context-manageme
 | `TOOLLOOM_ALLOWED_HOSTS` | Comma-separated extra `Host` names for the web UI |
 | `MODEL_CONTEXT_WINDOW` | Context window for the default model |
 | `TOOLLOOM_MAX_DEPTH` | How deep [subagents](extending.md#toolloom-as-a-subagent) may nest (default 2) |
+| `TOOLLOOM_SUBAGENT_IDLE` | Seconds a [subagent server](extending.md#toolloom-as-a-subagent) keeps an idle session's kernel (default 900) |
 | `TOOLLOOM_DEPTH` | Set by `toolloom agent-server` for what it starts; don't set it yourself |
 | `NO_COLOR` | Disable colour in the terminal |
 
@@ -276,6 +279,7 @@ result.
 | Path | Contents |
 | --- | --- |
 | `~/.toolloom/sessions/` | Transcripts (`<id>.jsonl`), their metadata (`<id>.meta.json`) and the lock held by the process running a turn (`<id>.lock`) |
+| `~/.toolloom/checkpoints/` | File checkpoints: one shadow git repository per workspace (`<hash>.git`), never inside the project |
 | `~/.toolloom/skills/` | Global skills |
 | `~/.toolloom/tools/` | Global toolbox modules, importable in every kernel |
 | `~/.toolloom/config.json` | Global configuration |

@@ -108,6 +108,24 @@ async def test_new_toolbox_directory_is_importable_in_a_running_kernel(make_runt
         await rt.aclose()
 
 
+async def test_save_skill_rejects_an_unknown_scope(make_runtime, workspace, tmp_path):
+    from toolloom.core.skills import target_dir
+
+    rt = make_runtime(servers=[])
+    live = await rt.open(workspace=workspace)
+    try:
+        out, failed = await live.kernel.execute("save_skill('odd', 'Odd', 'x', scope='weird')")
+        assert failed and "scope must be 'global' or 'project'" in out
+        assert "odd" not in [s.name for s in live.skills()]  # nothing written anywhere
+    finally:
+        await rt.aclose()
+    import pytest
+
+    with pytest.raises(ValueError, match="scope"):
+        target_dir("weird", workspace, tmp_path)
+    assert target_dir("global", workspace, tmp_path) == tmp_path / "skills"
+
+
 async def test_project_skill_uses_workspace_after_chdir(make_runtime, workspace):
     rt = make_runtime(servers=[])
     live = await rt.open(workspace=workspace)

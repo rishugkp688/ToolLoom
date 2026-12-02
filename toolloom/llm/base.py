@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from typing import Any, Protocol
 
 import httpx
@@ -112,7 +114,8 @@ class HttpProvider:
                             await asyncio.sleep(_backoff(attempt, response.headers))
                             continue
                         raise ProviderError(
-                            f"{self.name} HTTP {response.status_code}: {self._redact(body)[:1000]}",
+                            f"{self.name} HTTP {response.status_code}: "
+                            f"{self._redact(error_text(body))[:1000]}",
                             status=response.status_code,
                             retryable=response.status_code in RETRYABLE_STATUS,
                         )
@@ -141,15 +144,58 @@ class HttpProvider:
             ) from exc
         if response.status_code >= 400:
             raise ProviderError(
-                f"{self.name} HTTP {response.status_code}: {self._redact(response.text)[:500]}",
+                f"{self.name} HTTP {response.status_code}: "
+                f"{self._redact(error_text(response.text))[:500]}",
                 status=response.status_code,
             )
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:  # e.g. a proxy's HTML page with status 200
+            raise ProviderError(
+                f"{self.name}: {path} did not return JSON: "
+                f"{self._redact(error_text(response.text))[:200]}"
+            ) from exc
 
     async def aclose(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+
+_TAGS = re.compile(r"<(script|style)\b.*?</\1\s*>|<[^>]*>", re.I | re.S)
+
+
+def error_text(body: str) -> str:
+    """An error body fit for a message: an HTML page (a proxy's block page, a gateway
+    error) becomes its text, without markup or inline images."""
+    if "<html" in body[:2000].lower() or "<!doctype html" in body[:2000].lower():
+        body = _TAGS.sub(" ", body)
+    return " ".join(body.split())
+
+
+# What a malformed event (a missing field, a wrong type) raises while an adapter reads it.
+_MALFORMED = (AttributeError, KeyError, TypeError, ValueError, IndexError)
+
+
+async def guard_stream(
+    events: AsyncIterator[StreamEvent],
+    name: str,
+    redact: Callable[[str], str] | None = None,
+) -> AsyncIterator[StreamEvent]:
+    """`events`, with a malformed provider event reported as a ProviderError, not a crash.
+    Wrap only the reading of the provider's events: the request is built before, so a
+    bug in it is not passed off as a provider error."""
+    async with aclosing(events) as stream:  # type: ignore[type-var]
+        try:
+            async for event in stream:
+                yield event
+        except _MALFORMED as exc:
+            detail = f"{type(exc).__name__}: {exc}"
+            raise ProviderError(
+                f"{name}: malformed response from the provider "
+                f"({redact(detail) if redact else detail})",
+                retryable=True, code="provider",
+            ) from exc
 
 
 def _backoff(attempt: int, headers: Any) -> float:

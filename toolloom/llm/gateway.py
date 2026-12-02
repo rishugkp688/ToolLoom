@@ -41,18 +41,27 @@ PROVIDER_TYPES = {
 
 
 def build_provider(name: str, spec: dict[str, Any]) -> Provider:
+    if not isinstance(spec, dict):
+        raise ValueError(f"provider {name!r}: expected a JSON object, not {spec!r}")
     kind = spec.get("type", "openai")
-    if kind not in PROVIDER_TYPES:
+    if not isinstance(kind, str) or kind not in PROVIDER_TYPES:
         raise ValueError(f"provider {name!r}: unknown type {kind!r}")
     api_key = spec.get("api_key")
     if not api_key and spec.get("api_key_env"):
         api_key = os.environ.get(spec["api_key_env"])
     kwargs: dict[str, Any] = {"headers": spec.get("headers")}
     if "efforts" in spec:  # the levels this provider's models accept, overriding the adapter
-        kwargs["efforts"] = list(spec["efforts"] or [])
+        efforts = spec["efforts"] or []
+        if isinstance(efforts, str):
+            efforts = [efforts]
+        if not isinstance(efforts, list):
+            raise ValueError(f"provider {name!r}: \"efforts\" must be a list of levels")
+        kwargs["efforts"] = efforts
     cls = PROVIDER_TYPES[kind]
     if hasattr(cls, "from_spec"):  # adapters configured by more than a URL and a key
         return cls.from_spec(name, spec, **kwargs)
+    if not isinstance(spec.get("base_url"), str) or not spec["base_url"]:
+        raise ValueError(f"provider {name!r}: needs a \"base_url\"")
     return cls(
         name=name, base_url=spec["base_url"], api_key=api_key, **kwargs
     )
@@ -68,7 +77,8 @@ class Gateway:
         context_windows: dict[str, int] | None = None,
     ) -> None:
         if default_provider not in providers:
-            raise ValueError(f"default provider {default_provider!r} is not configured")
+            raise ValueError(f"default provider {default_provider!r} is not configured; "
+                             f"configured: {', '.join(sorted(providers)) or 'none'}")
         self.providers = providers
         self.default_provider = default_provider
         self.default_model = default_model

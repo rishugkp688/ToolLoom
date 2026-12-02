@@ -12,6 +12,7 @@ import asyncio
 import base64
 import inspect
 import json
+import re
 import socket
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
@@ -24,9 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from ...config import Config
 from ...core import skills as skill_store
 from ...core.prompt import BASE as DEFAULT_PROMPT
-from ...core.runtime import AgentSession, Runtime
-from ...core.session import SessionBusy
-from ...llm.types import EFFORTS, Image
+from ...core.runtime import AgentSession, RewindError, Runtime
+from ...core.session import SessionBusy, SessionGone
+from ...llm.types import EFFORTS, Image, ProviderError
 from . import files
 
 STATIC = Path(__file__).with_name("static")
@@ -39,6 +40,29 @@ INDEX_CSP = (
     "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; "
     "frame-ancestors 'none'; form-action 'none'"
 )
+# Session ids are made by SessionStore.create ("20261202-070219-6b6278"); anything else
+# (say "..\\..\\x") must never reach a path join.
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+MAX_UPLOAD = 50_000_000
+# A request body: an upload's base64 plus room for the rest of the JSON.
+MAX_BODY = MAX_UPLOAD * 4 // 3 + 1_000_000
+
+
+def check_sid(sid: str) -> str:
+    if not SESSION_ID.fullmatch(sid):
+        raise HTTPException(404, f"no session {sid}")
+    return sid
+
+
+def field(data: dict[str, Any], key: str, kind: type = str) -> Any:
+    """`data[key]` when it is missing, null or a `kind`; a 422 naming the key otherwise
+    (so `{"model": 5}` is an error, not a model named "5")."""
+    value = data.get(key)
+    if value is not None and not isinstance(value, kind):
+        what = {str: "a string", list: "a list", dict: "an object",
+                bool: "true or false"}.get(kind, kind.__name__)
+        raise HTTPException(422, f"{key} must be {what}")
+    return value
 
 
 def _hostname(host_header: str) -> str:
@@ -112,13 +136,16 @@ class WebApp:
 
     async def live(self, sid: str) -> AgentSession:
         try:
-            return await self.runtime.open(sid)
+            return await self.runtime.open(check_sid(sid))
         except KeyError as exc:
             raise HTTPException(404, f"no session {sid}") from exc
+        except (ValueError, OSError) as exc:  # damaged metadata, workspace now a file...
+            raise HTTPException(
+                422, f"cannot open session {sid}: {type(exc).__name__}: {exc}") from exc
 
     def running(self, sid: str) -> bool:
         """Running here, or in another process (a subagent server started by Codex)."""
-        live = self.runtime.live.get(sid)
+        live = self.runtime.live.get(check_sid(sid))
         return bool(live and live.running) or self.runtime.store.busy(sid)
 
     async def writable(self, sid: str) -> AgentSession:
@@ -140,6 +167,9 @@ class WebApp:
                         await state.push(event)
             except asyncio.CancelledError:
                 await state.push({"type": "done", "stop_reason": "interrupted"})
+            except SessionGone as exc:
+                await state.push({"type": "error", "message": str(exc)})
+                await state.push({"type": "done", "stop_reason": "error"})
             except Exception as exc:  # noqa: BLE001
                 await state.push({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
                 await state.push({"type": "done", "stop_reason": "error"})
@@ -184,16 +214,45 @@ def create_app(
         if origin and origin.split("://", 1)[-1] != request.headers.get("host"):
             return JSONResponse({"detail": "cross-origin request refused"}, 403)
         if request.method in ("POST", "PUT", "PATCH"):
-            if "application/json" not in (request.headers.get("content-type") or ""):
+            # The media type itself: "text/plain; x=application/json" is a "simple"
+            # content type a cross-site form may send without a CORS preflight.
+            ctype = (request.headers.get("content-type") or "").split(";", 1)[0]
+            if ctype.strip().lower() != "application/json":
                 return JSONResponse({"detail": "send application/json"}, 415)
         return await call_next(request)
 
+    @app.exception_handler(Exception)
+    async def unexpected(_request: Request, exc: Exception):
+        # Still logged with its traceback; the UI gets a message it can show.
+        return JSONResponse({"detail": f"internal error: {type(exc).__name__}: {exc}"}, 500)
+
     async def body(request: Request) -> dict[str, Any]:
+        # Bounded before it is read: refused by its Content-Length, or (without one)
+        # once the streamed bytes pass the limit.
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                too_big = int(declared) > MAX_BODY
+            except ValueError as exc:
+                raise HTTPException(400, "invalid Content-Length") from exc
+            if too_big:
+                raise HTTPException(413, f"request body too large ({MAX_BODY} bytes max)")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_BODY:
+                raise HTTPException(413, f"request body too large ({MAX_BODY} bytes max)")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw.strip():
+            return {}
         try:
-            data = await request.json()
-        except json.JSONDecodeError:
-            data = {}
-        return data if isinstance(data, dict) else {}
+            data = json.loads(raw)
+        except ValueError as exc:  # also bytes that aren't UTF-8
+            raise HTTPException(400, f"invalid JSON body: {exc}") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(422, "the body must be a JSON object")
+        return data
 
     @app.get("/api/config")
     async def get_config():
@@ -228,10 +287,20 @@ def create_app(
     @app.post("/api/sessions")
     async def create(request: Request):
         data = await body(request)
-        workspace = Path(data.get("workspace") or default_workspace).expanduser()
+        raw = field(data, "workspace") or str(default_workspace)
+        model = field(data, "model") or None
+        if "\0" in raw:
+            raise HTTPException(422, "workspace must not contain a NUL character")
+        workspace = Path(raw).expanduser()
         if not workspace.is_absolute():
             raise HTTPException(422, "workspace must be an absolute path")
-        live = await runtime.open(workspace=workspace, model=data.get("model") or None)
+        # In a thread: a path on an unreachable share can block for many seconds.
+        if not await asyncio.to_thread(lambda: not workspace.exists() or workspace.is_dir()):
+            raise HTTPException(422, f"workspace is not a folder: {workspace}")
+        try:
+            live = await runtime.open(workspace=workspace, model=model)
+        except (OSError, ValueError) as exc:  # e.g. a folder it may not create
+            raise HTTPException(422, f"cannot open workspace {workspace}: {exc}") from exc
         if "effort" in data:  # explicit, so null/"default" means the provider's default
             try:
                 live.set_effort(data["effort"])
@@ -246,7 +315,11 @@ def create_app(
         # Load the model list first: it decides the model's effort levels in info().
         window = await runtime.gateway.context_window(live.agent.model)
         info = live.info()
-        info["messages"] = [m.to_dict() for m in live.session.messages]
+        # id, turn (a rewind can go to just before it) and note (written by ToolLoom)
+        info["messages"] = [
+            {**m.to_dict(), **live.session.describe(i)}
+            for i, m in enumerate(live.session.messages)
+        ]
         info["summary"] = live.session.compaction.summary if live.session.compaction else None
         info["running"] = web.running(sid)
         info["external"] = live.external  # read-only here; the UI polls for progress
@@ -265,40 +338,45 @@ def create_app(
 
     @app.post("/api/sessions/{sid}/title")
     async def set_title(sid: str, request: Request):
-        title = str((await body(request)).get("title") or "").strip()[:200]
+        title = (field(await body(request), "title") or "").strip()[:200]
         if not title:
             raise HTTPException(422, "title is required")
         live = await web.writable(sid)
         live.session.update_meta(title=title, title_source="user")
         return {"title": title}
 
-    def fs_errors(fn):
+    async def fs_errors(fn):
+        # In a thread: a path on a slow or unreachable share (\\host\share) can block
+        # for many seconds, and must not freeze every other request meanwhile.
         try:
-            return fn()
+            return await asyncio.to_thread(fn)
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise HTTPException(404, f"not found: {exc}") from exc
+        except (OSError, ValueError) as exc:  # NUL bytes, invalid names, too long, ...
+            raise HTTPException(422, f"invalid path: {exc}") from exc
 
     @app.get("/api/fs/dirs")
     async def fs_dirs(path: str | None = None):
-        return files.list_dirs(path)
+        return await fs_errors(lambda: files.list_dirs(path))
 
     @app.get("/api/sessions/{sid}/files")
     async def list_files(sid: str, path: str = ""):
         live = await web.live(sid)
-        return fs_errors(lambda: files.list_files(live.workspace, path))
+        return await fs_errors(lambda: files.list_files(live.workspace, path))
 
     @app.get("/api/sessions/{sid}/file")
     async def read_file(sid: str, path: str):
         live = await web.live(sid)
-        return fs_errors(lambda: files.read_file(live.workspace, path))
+        return await fs_errors(lambda: files.read_file(live.workspace, path))
 
     @app.get("/api/sessions/{sid}/raw")
     async def raw_file(sid: str, path: str):
         live = await web.live(sid)
-        target = fs_errors(lambda: files.inside(live.workspace, path))
-        if not target.is_file():
+        target = await fs_errors(lambda: files.inside(live.workspace, path))
+        # is_file() raises (ENAMETOOLONG, a bad name) where a 404 is the right answer
+        if not await fs_errors(lambda: target.is_file()):
             raise HTTPException(404, "not found")
         # Workspace files can come from anywhere (a cloned repo). Opened directly, an
         # .svg or .html would otherwise run script on this origin and drive the API.
@@ -321,22 +399,30 @@ def create_app(
     @app.post("/api/sessions/{sid}/upload")
     async def upload(sid: str, request: Request):
         data = await body(request)
-        name = Path(str(data.get("name") or "file")).name
+        name = files.safe_name(field(data, "name") or "file")
+        encoded = field(data, "data") or ""
+        if len(encoded) > MAX_UPLOAD * 4 // 3 + 4:  # don't decode what is too big anyway
+            raise HTTPException(413, "file too large (50 MB max)")
         try:
-            content = base64.b64decode(str(data.get("data") or ""), validate=True)
+            content = base64.b64decode(encoded, validate=True)
         except ValueError as exc:
             raise HTTPException(422, "data must be base64") from exc
-        if len(content) > 50_000_000:
+        if len(content) > MAX_UPLOAD:
             raise HTTPException(413, "file too large (50 MB max)")
         live = await web.live(sid)
-        folder = live.workspace / ".toolloom" / "uploads"
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / name
-        stem, suffix, n = target.stem, target.suffix, 1
-        while target.exists():
-            target = folder / f"{stem}-{n}{suffix}"
-            n += 1
-        target.write_bytes(content)
+
+        def save() -> Path:
+            folder = live.workspace / ".toolloom" / "uploads"
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / name
+            stem, suffix, n = target.stem, target.suffix, 1
+            while target.exists():
+                target = folder / f"{stem}-{n}{suffix}"
+                n += 1
+            target.write_bytes(content)
+            return target
+
+        target = await fs_errors(save)
         return {"path": target.relative_to(live.workspace).as_posix(), "size": len(content)}
 
     # -- built-in tools (as reported by the workspace MCP server itself) ----------------
@@ -371,15 +457,17 @@ def create_app(
             return (await web.live(sid)).workspace
         return default_workspace
 
-    def skill_errors(fn):
+    async def skill_errors(fn):
         try:
-            return fn()
+            return await asyncio.to_thread(fn)  # an archive can take a while to unpack
         except (ValueError, FileExistsError) as exc:
             raise HTTPException(422, str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(422, f"{type(exc).__name__}: {exc}") from exc
 
     @app.get("/api/skills")
     async def list_skills(session: str | None = None):
@@ -388,24 +476,28 @@ def create_app(
                 "global_dir": str(cfg.home / "skills"),
                 "project_dir": str(ws / ".toolloom" / "skills")}
 
+    async def skill_root(d: dict[str, Any]) -> Path:
+        ws = await ws_for(field(d, "session"))
+        scope = d.get("scope", "global")
+        return await skill_errors(lambda: skill_store.target_dir(scope, ws, cfg.home))
+
     @app.post("/api/skills")
     async def create_skill(request: Request):
         d = await body(request)
-        ws = await ws_for(d.get("session"))
-        root = skill_store.target_dir(d.get("scope", "global"), ws, cfg.home)
-        folder = skill_errors(lambda: skill_store.create_skill(
-            root, str(d.get("name") or "").strip(), str(d.get("description") or ""),
-            str(d.get("instructions") or ""), overwrite=bool(d.get("overwrite"))))
+        root = await skill_root(d)
+        name, description = field(d, "name") or "", field(d, "description") or ""
+        instructions = field(d, "instructions") or ""
+        folder = await skill_errors(lambda: skill_store.create_skill(
+            root, name.strip(), description, instructions, overwrite=bool(d.get("overwrite"))))
         return {"installed": [folder.name], "dir": str(folder)}
 
     @app.post("/api/skills/install")
     async def install_skill(request: Request):
         d = await body(request)
-        ws = await ws_for(d.get("session"))
-        root = skill_store.target_dir(d.get("scope", "global"), ws, cfg.home)
+        root = await skill_root(d)
         overwrite = bool(d.get("overwrite"))
-        if d.get("url"):
-            url = str(d["url"]).strip()
+        if field(d, "url"):
+            url = d["url"].strip()
             try:
                 names = await asyncio.to_thread(skill_store.install_url, root, url, overwrite)
             except (ValueError, FileExistsError, OSError) as exc:
@@ -414,32 +506,36 @@ def create_app(
                 raise HTTPException(422, f"install failed: {exc}") from exc
         else:
             try:
-                data = base64.b64decode(str(d.get("data") or ""), validate=True)
+                data = base64.b64decode(field(d, "data") or "", validate=True)
             except ValueError as exc:
                 raise HTTPException(422, "data must be base64") from exc
-            names = skill_errors(lambda: skill_store.install_archive(
-                root, str(d.get("filename") or "skill.zip"), data, overwrite))
+            filename = field(d, "filename") or "skill.zip"
+            names = await skill_errors(lambda: skill_store.install_archive(
+                root, filename, data, overwrite))
         return {"installed": names, "dir": str(root)}
 
     @app.get("/api/skills/file")
     async def read_skill(path: str, session: str | None = None):
         ws = await ws_for(session)
-        target = skill_errors(lambda: skill_store.check_skill_file(Path(path), ws, cfg.home))
-        return {"path": str(target), "content": target.read_text(encoding="utf-8")}
+        target = await skill_errors(lambda: skill_store.check_skill_file(Path(path), ws,
+                                                                         cfg.home))
+        content = await skill_errors(lambda: target.read_text(encoding="utf-8",
+                                                              errors="replace"))
+        return {"path": str(target), "content": content}
 
     @app.post("/api/skills/file")
     async def save_skill(request: Request):
         d = await body(request)
-        ws = await ws_for(d.get("session"))
-        target = skill_errors(lambda: skill_store.check_skill_file(Path(str(d.get("path"))),
-                                                                   ws, cfg.home))
-        target.write_text(str(d.get("content") or ""), encoding="utf-8")
+        ws = await ws_for(field(d, "session"))
+        path, content = Path(field(d, "path") or ""), field(d, "content") or ""
+        target = await skill_errors(lambda: skill_store.check_skill_file(path, ws, cfg.home))
+        await skill_errors(lambda: target.write_text(content, encoding="utf-8"))
         return {"ok": True}
 
     @app.delete("/api/skills")
     async def delete_skill(path: str, session: str | None = None):
         ws = await ws_for(session)
-        skill_errors(lambda: skill_store.delete_skill(Path(path), ws, cfg.home))
+        await skill_errors(lambda: skill_store.delete_skill(Path(path), ws, cfg.home))
         return {"ok": True}
 
     # -- system prompt ----------------------------------------------------------------------
@@ -451,31 +547,33 @@ def create_app(
             "custom": runtime.base_prompt() is not None, "file": str(runtime.prompt_file),
             "global_file": str(cfg.home / "AGENTS.md"),
         }
-        gfile = cfg.home / "AGENTS.md"
-        out["global_instructions"] = gfile.read_text(encoding="utf-8") if gfile.is_file() else ""
+        def text_of(path: Path) -> str:  # hand-edited files may not be UTF-8
+            return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+        out["global_instructions"] = text_of(cfg.home / "AGENTS.md")
         if session:
             live = await web.live(session)
             pfile = live.workspace / "AGENTS.md"
             out["project_file"] = str(pfile)
-            out["project_instructions"] = (pfile.read_text(encoding="utf-8")
-                                           if pfile.is_file() else "")
+            out["project_instructions"] = text_of(pfile)
             out["preview"] = live.system_prompt()
         return out
 
     @app.post("/api/prompt")
     async def set_prompt(request: Request):
-        d = await body(request)
-        text = d.get("base")
+        text = field(await body(request), "base")
         runtime.set_base_prompt(None if not text or text.strip() == DEFAULT_PROMPT.strip()
-                                else str(text))
+                                else text)
         return {"custom": runtime.base_prompt() is not None}
 
     @app.post("/api/prompt/instructions")
     async def set_instructions(request: Request):
         d = await body(request)
-        content = str(d.get("content") or "")
+        content = field(d, "content") or ""
         if d.get("scope") == "project":
-            target = (await web.live(str(d.get("session")))).workspace / "AGENTS.md"
+            if not field(d, "session"):
+                raise HTTPException(422, "session is required for project instructions")
+            target = (await web.live(d["session"])).workspace / "AGENTS.md"
         else:
             target = cfg.home / "AGENTS.md"
         if content.strip():
@@ -492,7 +590,7 @@ def create_app(
     @app.post("/api/mcp")
     async def mcp_set(request: Request):
         data = await body(request)
-        name = str(data.get("name") or "").strip()
+        name = (field(data, "name") or "").strip()
         config = data.get("config")
         if not name or not name.replace("-", "").replace("_", "").isalnum():
             raise HTTPException(422, "name must be letters, digits, - or _")
@@ -500,6 +598,13 @@ def create_app(
             raise HTTPException(422, "'workspace' is the built-in server")
         if not isinstance(config, dict) or not (config.get("command") or config.get("url")):
             raise HTTPException(422, "config needs a command or a url")
+        for key, kind in (("command", str), ("url", str), ("args", list), ("env", dict),
+                          ("headers", dict), ("cwd", str)):
+            field(config, key, kind)
+        if not all(isinstance(a, str) for a in config.get("args") or []):
+            raise HTTPException(422, "args must be a list of strings")
+        if not isinstance(config.get("timeout") or 0, (int, float)):
+            raise HTTPException(422, "timeout must be a number of seconds")
         try:
             return await runtime.set_server(name, config)
         except TypeError as exc:
@@ -520,7 +625,7 @@ def create_app(
     @app.delete("/api/sessions/{sid}")
     async def delete(sid: str):
         try:
-            await runtime.delete_session(sid)
+            await runtime.delete_session(check_sid(sid))
         except SessionBusy as exc:  # running in another process
             raise HTTPException(409, str(exc)) from exc
         web.runs.pop(sid, None)
@@ -529,16 +634,32 @@ def create_app(
     @app.post("/api/sessions/{sid}/messages")
     async def send(sid: str, request: Request):
         data = await body(request)
-        text = str(data.get("text") or "").strip()
+        text = (field(data, "text") or "").strip()
         if not text:
             raise HTTPException(422, "text is required")
+        # Attached images: workspace-relative paths, or {media_type, data} (base64) as a
+        # rewind hands back the message it set aside.
+        given = field(data, "images", list) or []
+        if not all(isinstance(i, str) or (isinstance(i, dict) and isinstance(i.get("data"), str))
+                   for i in given):
+            raise HTTPException(
+                422, "images must be a list of workspace-relative paths or "
+                "{media_type, data} objects")
         live = await web.writable(sid)
         images = []
-        for rel in data.get("images") or []:  # attached images, relative to the workspace
+        for n, item in enumerate(given, 1):
             try:
-                images.append(Image.from_file(files.inside(live.workspace, str(rel))))
-            except (OSError, PermissionError, ValueError) as exc:
-                raise HTTPException(422, f"cannot attach {rel}: {exc}") from exc
+                if isinstance(item, str):
+                    images.append(await asyncio.to_thread(
+                        Image.from_file, files.inside(live.workspace, item)))
+                else:
+                    if len(item["data"]) > MAX_UPLOAD * 4 // 3 + 4:
+                        raise ValueError("image too large")
+                    # The type is sniffed from the bytes, never taken from the client.
+                    images.append(Image.from_bytes(base64.b64decode(item["data"], validate=True)))
+            except (OSError, ValueError) as exc:
+                what = item if isinstance(item, str) else f"image {n}"
+                raise HTTPException(422, f"cannot attach {what}: {exc}") from exc
         while live.running:
             if live.agent.steer(text, images) is not False:  # None: an older core
                 return {"steered": True}
@@ -583,14 +704,14 @@ def create_app(
 
     @app.post("/api/sessions/{sid}/stop")
     async def stop(sid: str):
-        live = runtime.live.get(sid)
+        live = runtime.live.get(check_sid(sid))
         if live and live.task and not live.task.done():
             live.task.cancel()
         return {"ok": True}
 
     @app.post("/api/sessions/{sid}/model")
     async def set_model(sid: str, request: Request):
-        model = str((await body(request)).get("model") or "").strip()
+        model = (field(await body(request), "model") or "").strip()
         if not model:
             raise HTTPException(422, "model is required")
         live = await web.writable(sid)
@@ -613,10 +734,53 @@ def create_app(
             raise HTTPException(409, "session is running")
         live = await web.writable(sid)
         try:
-            event = await live.compact((await body(request)).get("focus"))
+            event = await live.compact(field(await body(request), "focus") or None)
         except SessionBusy as exc:  # another process claimed it since the check above
             raise HTTPException(409, str(exc)) from exc
+        except (ProviderError, RuntimeError) as exc:  # the summary call failed or was empty
+            raise HTTPException(502, f"compaction failed: {exc}") from exc
         return {"compacted": event is not None, "summary": event and event["summary"]}
+
+    async def restoring(sid: str, action):
+        """Undo, redo or rewind: refused (409) while a turn runs or the session or
+        workspace is busy; 422 when there is nothing to do."""
+        if web.running(sid):
+            raise HTTPException(409, "session is running")
+        live = await web.writable(sid)
+        try:
+            return await action(live)
+        except SessionBusy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RewindError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/sessions/{sid}/turns")
+    async def turns(sid: str):
+        return (await web.live(sid)).turns()
+
+    @app.post("/api/sessions/{sid}/rewind")
+    async def rewind(sid: str, request: Request):
+        data = await body(request)
+        turn, expect = field(data, "turn") or "", field(data, "expect", list)
+        conversation, with_files = field(data, "conversation", bool), field(data, "files", bool)
+        preview = bool(field(data, "preview", bool))
+        return await restoring(sid, lambda live: live.rewind(
+            turn, conversation=conversation is not False, files=with_files is not False,
+            preview=preview, expect=expect))
+
+    @app.post("/api/sessions/{sid}/undo")
+    async def undo(sid: str, request: Request):
+        data = await body(request)
+        expect = field(data, "expect", list)
+        return await restoring(sid, lambda live: live.undo(
+            preview=bool(field(data, "preview", bool)), expect=expect))
+
+    @app.post("/api/sessions/{sid}/redo")
+    async def redo(sid: str, request: Request):
+        data = await body(request)
+        expect = field(data, "expect", list)
+        return await restoring(sid, lambda live: live.redo(
+            preview=bool(field(data, "preview", bool)), expect=expect))
 
     @app.post("/api/sessions/{sid}/kernel/restart")
     async def restart_kernel(sid: str):

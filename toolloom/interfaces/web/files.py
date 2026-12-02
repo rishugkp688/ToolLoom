@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -28,10 +29,28 @@ def list_dirs(path: str | None) -> dict[str, Any]:
             if entry.is_dir() and not entry.name.startswith("."):
                 dirs.append({"name": entry.name, "path": str(entry),
                              "git": (entry / ".git").exists()})
-    except PermissionError:
+    except OSError:  # unreadable, or gone meanwhile: show what was listed
         pass
     return {"path": str(base), "parent": str(base.parent) if base.parent != base else None,
             "dirs": dirs, "git": (base / ".git").exists(), "home": str(Path.home())}
+
+
+_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+             *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_name(name: str, limit: int = 120) -> str:
+    """An uploaded file's name, safe as one path segment on every OS: no folders,
+    no characters Windows refuses (":" would also write an NTFS alternate data
+    stream), no trailing dots or spaces, no device names, not too long."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).strip(" .")
+    if name.split(".")[0].strip().upper() in _RESERVED:  # "CON.txt" is the console too
+        name = f"_{name}"
+    if len(name) > limit:
+        suffix = Path(name).suffix[:16]
+        name = name[:limit - len(suffix)].rstrip(" .") + suffix
+    return name or "file"
 
 
 def inside(root: Path, rel: str) -> Path:

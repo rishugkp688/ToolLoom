@@ -1,5 +1,5 @@
 // ToolLoom web UI — application shell. All agent logic lives in the backend.
-import { h, ico, $, prefs, toast, menu, copyText, download, confirmDialog, relTime, basename, fmtTokens, modKey } from "./util.js";
+import { h, ico, $, prefs, toast, menu, copyText, download, confirmDialog, modal, relTime, basename, fmtTokens, modKey } from "./util.js";
 import { icon } from "./icons.js";
 import { get, post, del } from "./api.js";
 import { TurnView, userBubble, renderHistory } from "./transcript.js";
@@ -325,8 +325,9 @@ class App {
           h("button.link", { text: "View", onclick: () => { this.togglePanel(true); this.panel.show("context"); } })));
         this.turn = renderHistory(this.thread, info.messages, {
           running: info.running, onRetry: (t) => this.send(t), onEdit: (t) => { this.composer.value = t; this.composer.focus(); },
+          onRewind: (turn, text) => this.rewindTo(turn, text),
         });
-        const lastUser = [...info.messages].reverse().find((m) => m.role === "user");
+        const lastUser = [...info.messages].reverse().find((m) => m.role === "user" && !m.note);
         this.composer.lastSent = lastUser?.content;
       } else this.thread.replaceChildren(this.hero());
     }
@@ -421,7 +422,7 @@ class App {
   }
 
   pickModel(anchor, onSelect, selected) {
-    if (!this.models.length) get("/api/models").then((m) => { this.models = m; });
+    if (!this.models.length) get("/api/models").then((m) => { this.models = m; }).catch(() => {});
     const refresh = async () => {
       this.models = await get("/api/models?refresh=true");  // re-ask every backend
       this.paintTopbar();
@@ -499,8 +500,8 @@ class App {
       try { res = await post(`/api/sessions/${this.session.id}/model`, { model: id }); } catch (err) { return toast(err.message, "error"); }
       this.session.model = id;
       this.session.backend = res.backend;
-      const info = await get(`/api/sessions/${this.session.id}`);
-      Object.assign(this.session, { context_window: info.context_window, efforts: info.efforts, effective_effort: info.effective_effort });
+      const info = await get(`/api/sessions/${this.session.id}`).catch(() => null);  // the switch itself worked
+      if (info) Object.assign(this.session, { context_window: info.context_window, efforts: info.efforts, effective_effort: info.effective_effort });
     } else this.draft.model = id;
     this.paintTopbar();
     toast(`Model: ${modelName(id, this.models)} · via ${backendLabel(backendOf(id))}`);
@@ -517,6 +518,9 @@ class App {
     }
     const sid = this.session.id;
     if (this.session.external) return toast("This session is running in another ToolLoom process; wait for it to finish", "warn");
+    // A rewound message's images ({media_type, data}) go with the next send here.
+    if (this.rewoundImages?.sid === sid) images = [...this.rewoundImages.images, ...images];
+    this.rewoundImages = null;
     if (this.running) {
       const bubble = userBubble(text, { queued: true, images: this.imageUrls(sid, images) });
       bubble.classList.add("pending-steer");
@@ -586,7 +590,8 @@ class App {
 
   /** Workspace-relative image paths → thumbnail sources served by the raw-file endpoint. */
   imageUrls(sid, paths) {
-    return paths.map((path) => ({ url: `/api/sessions/${sid}/raw?path=${encodeURIComponent(path)}` }));
+    // A path in the workspace, or an inline {media_type, data} image (shown as is).
+    return paths.map((path) => (typeof path === "string" ? { url: `/api/sessions/${sid}/raw?path=${encodeURIComponent(path)}` } : path));
   }
 
   stop() {
@@ -664,6 +669,9 @@ class App {
         this.renderSessions();
         break;
       case "notice": t.notice(ev.text, "info"); break;
+      case "checkpoint":
+        if (ev.files?.length) t.notice(`${ev.files.length} file${ev.files.length === 1 ? "" : "s"} changed · /undo puts ${ev.files.length === 1 ? "it" : "them"} back`, "info");
+        break;
       case "error": t.error(ev.message); break;
       case "done":
         if (t) { t.durationMs = Date.now() - t.started; t.finish({ stopReason: ["end_turn", "stop_sequence", "error"].includes(ev.stop_reason) ? null : ev.stop_reason, isLast: true }); }
@@ -716,14 +724,89 @@ class App {
     finally { if (btn) { btn.disabled = false; btn.textContent = "Compact conversation"; } }
   }
 
+  // ------------------------------------------------------------ undo, redo, rewind
+
+  restorePlan(r) {
+    const marks = { restore: "~", create: "+", delete: "−" };
+    return [
+      r.changes.length
+        ? h("ul", r.changes.map((c) => h("li", h("code", { text: `${marks[c.action]} ${c.path}` }))))
+        : h("p.muted", { text: "No files to put back." }),
+      r.drift.length ? h("p", { text: `⚠ Edited since the agent changed them; those edits will be lost: ${r.drift.join(", ")}` }) : null,
+      ...r.warnings.map((w) => h("p.muted", { text: w })),
+    ];
+  }
+
+  async restoreFiles(kind) {  // "undo" or "redo"
+    if (!this.session) return;
+    if (this.running) return toast("Wait for the agent to finish first", "warn");
+    const url = `/api/sessions/${this.session.id}/${kind}`;
+    let r;
+    try { r = await post(url, { preview: true }); } catch (err) { return toast(err.message, "error"); }
+    if (!r.changes.length) return toast("No files to put back");
+    modal({
+      title: kind === "undo" ? "Undo the last turn's file changes" : "Re-apply the undone changes",
+      body: h("div", h("p.muted", { text: kind === "undo" ? "The conversation stays; the agent is told the files were put back." : "These files go back to how they were before the undo." }), ...this.restorePlan(r)),
+      actions: [{ label: "Cancel", value: null }, {
+        label: kind === "undo" ? "Undo" : "Redo", kind: "primary", run: async (close) => {
+          close();
+          try {
+            const res = await post(url, { expect: r.changes });
+            toast(res.failed.length ? `Not put back: ${res.failed.join("; ")}` : kind === "undo" ? "Files put back" : "Changes re-applied", res.failed.length ? "warn" : "info");
+            await this.openSession(this.session.id);
+          }
+          catch (err) { toast(err.message, "error"); }
+        },
+      }],
+    });
+  }
+
+  async rewindTo(turn, text) {
+    if (!this.session) return;
+    if (this.running) return toast("Wait for the agent to finish first", "warn");
+    const url = `/api/sessions/${this.session.id}/rewind`;
+    let r;
+    try { r = await post(url, { turn, preview: true }); } catch (err) { return toast(err.message, "error"); }
+    const go = (conversation, files) => async (close) => {
+      close();
+      try {
+        const res = await post(url, { turn, conversation, files, expect: r.changes });
+        await this.openSession(this.session.id);
+        // Its images go with the next message sent in this session.
+        const imgs = conversation ? res.images || [] : [];
+        this.rewoundImages = imgs.length ? { sid: this.session.id, images: imgs } : null;
+        if (conversation) { this.composer.value = res.text; this.composer.focus(); }
+        const withImages = imgs.length ? ` (${imgs.length} image${imgs.length === 1 ? "" : "s"} re-attached)` : "";
+        if (res.failed.length) toast(`Not put back: ${res.failed.join("; ")}`, "warn", 8000);
+        else toast(conversation ? `Rewound: your message is back in the box to edit and send${withImages}` : "Files put back");
+      } catch (err) { toast(err.message, "error"); }
+    };
+    const files = r.changes.length > 0;
+    const short = (text || "").length > 120 ? `${text.slice(0, 120)}…` : text;
+    modal({
+      title: "Rewind to before this message",
+      body: h("div",
+        h("p.muted", { text: `“${short}” and everything after it is set aside (it stays in the session file). The Python kernel keeps running.` }),
+        files ? h("p", { text: "Files the agent changed since then:" }) : null,
+        ...this.restorePlan(r)),
+      actions: [
+        { label: "Cancel", value: null },
+        files ? { label: "Files only", run: go(false, true) } : null,
+        { label: files ? "Conversation only" : "Rewind conversation", kind: files ? "" : "primary", run: go(true, false) },
+        files ? { label: "Conversation & files", kind: "primary", run: go(true, true) } : null,
+      ].filter(Boolean),
+    });
+  }
+
   async restartKernel() {
     if (!this.session) return;
-    await post(`/api/sessions/${this.session.id}/kernel/restart`);
+    try { await post(`/api/sessions/${this.session.id}/kernel/restart`); } catch (err) { return toast(err.message, "error"); }
     toast("Python kernel restarted — state cleared");
   }
 
   async exportSession(id) {
-    const info = id === this.session?.id ? this.session : await get(`/api/sessions/${id}`);
+    let info;
+    try { info = id === this.session?.id ? this.session : await get(`/api/sessions/${id}`); } catch (err) { return toast(err.message, "error"); }
     const lines = [`# ${info.title || "ToolLoom session"}`, "", `- Workspace: \`${info.workspace}\``, `- Model: \`${info.model}\``, `- Effort: ${info.effective_effort || "default"}`, ""];
     for (const m of info.messages) {
       if (m.role === "user") lines.push("## You", "", m.content || "", "");
@@ -747,6 +830,8 @@ class App {
   slashCommands() {
     return [
       { name: "/compact", desc: "Summarise older history now", icon: "layers", run: (arg) => this.compact(arg) },
+      { name: "/undo", desc: "Put back the files the last turn changed", icon: "rewind", run: () => this.restoreFiles("undo") },
+      { name: "/redo", desc: "Re-apply what /undo put back", icon: "refresh", run: () => this.restoreFiles("redo") },
       { name: "/model", desc: "Switch model", icon: "cpu", run: () => this.pickModel($("#model-pill"), (id) => this.setModel(id), this.currentModel()) },
       { name: "/effort", desc: "Set reasoning effort (low … max)", icon: "zap", run: (arg) => (arg ? this.setEffort(arg === "default" ? null : arg) : this.pickEffort($("#effort-pill"))) },
       { name: "/new", desc: "Start a new session", icon: "plus", run: () => this.showDraft() },
@@ -772,6 +857,8 @@ class App {
       { label: "Browse files", icon: "folderOpen", run: () => { this.togglePanel(true); this.panel.show("files"); } },
       { label: "Context usage", icon: "layers", run: () => { this.togglePanel(true); this.panel.show("context"); } },
       { label: "Compact conversation", icon: "layers", run: () => this.compact() },
+      { label: "Undo the last turn's file changes", icon: "rewind", keywords: "undo revert checkpoint", run: () => this.restoreFiles("undo") },
+      { label: "Redo undone file changes", icon: "refresh", keywords: "redo checkpoint", run: () => this.restoreFiles("redo") },
       { label: "Export as Markdown", icon: "download", run: () => this.session && this.exportSession(this.session.id) },
       { label: "Restart Python kernel", icon: "power", run: () => this.restartKernel() },
       { label: "Toggle theme", icon: "sun", keywords: "dark light", run: () => this.setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark") },

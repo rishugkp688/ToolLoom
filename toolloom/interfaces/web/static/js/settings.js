@@ -415,6 +415,12 @@ async function prompt(pane, app) {
   const tabs = h("div");
   const body = h("div.prompt-body");
 
+  // A failed save must say so (and keep the text), not fail silently.
+  const save = (fn, msg) => async () => {
+    try { await fn(); } catch (err) { return toast(err.message, "error"); }
+    toast(msg);
+    reload().catch((err) => toast(err.message, "error"));
+  };
   const editor = (value, rows = 16) => { const ta = h("textarea.input.mono.editor", { rows }); ta.value = value; return ta; };
 
   const views = {
@@ -424,21 +430,21 @@ async function prompt(pane, app) {
         ta,
         h("div.row-gap.end",
           h("span.muted.small.grow", { text: data.custom ? `Custom · saved in ${data.file}` : "Using the built-in default" }),
-          h("button.btn", { text: "Reset to default", onclick: async () => { await post("/api/prompt", { base: "" }); toast("Reset to default"); reload(); } }),
-          h("button.btn.btn-primary", { text: "Save", onclick: async () => { await post("/api/prompt", { base: ta.value }); toast("System prompt saved — applies from the next message"); reload(); } }))];
+          h("button.btn", { text: "Reset to default", onclick: save(() => post("/api/prompt", { base: "" }), "Reset to default") }),
+          h("button.btn.btn-primary", { text: "Save", onclick: save(() => post("/api/prompt", { base: ta.value }), "System prompt saved — applies from the next message") }))];
     },
     global: () => {
       const ta = editor(data.global_instructions, 14);
       return [h("p.set-desc", { text: `Personal instructions for every project (${data.global_file}). Your preferences, conventions, tools you like.` }),
         ta,
-        h("div.row-gap.end", h("button.btn.btn-primary", { text: "Save", onclick: async () => { await post("/api/prompt/instructions", { scope: "global", content: ta.value }); toast("Saved"); reload(); } }))];
+        h("div.row-gap.end", h("button.btn.btn-primary", { text: "Save", onclick: save(() => post("/api/prompt/instructions", { scope: "global", content: ta.value }), "Saved") }))];
     },
     project: () => {
       if (!sid) return [h("p.set-desc", { text: "Open a session to edit that project's AGENTS.md." })];
       const ta = editor(data.project_instructions, 14);
       return [h("p.set-desc", { text: `Project instructions, read from ${data.project_file}. Also picked up from CLAUDE.md. Commit it so the whole team shares it.` }),
         ta,
-        h("div.row-gap.end", h("button.btn.btn-primary", { text: "Save", onclick: async () => { await post("/api/prompt/instructions", { scope: "project", session: sid, content: ta.value }); toast("Saved"); reload(); } }))];
+        h("div.row-gap.end", h("button.btn.btn-primary", { text: "Save", onclick: save(() => post("/api/prompt/instructions", { scope: "project", session: sid, content: ta.value }), "Saved") }))];
     },
     preview: () => {
       if (!data.preview) return [h("p.set-desc", { text: "Open a session to preview its full assembled prompt." })];

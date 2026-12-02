@@ -1,9 +1,20 @@
 """Append-only JSONL sessions. The file is the complete, human-readable transcript.
 
+A session is a tree. Messages and compactions are nodes with an ``id`` and the
+``parent`` they continue; ``head`` is the newest node of the active branch, and
+``Session.messages`` is that branch from its first message to the head. Rewinding
+appends a ``head`` entry that moves it back. Nothing is ever deleted or rewritten.
+
 Entry types:
-  {"type": "message", "message": {...}}
-  {"type": "compaction", "summary": str, "first_kept": int}   # message index
-  {"type": "prune", "indices": [int, ...]}                    # tool outputs hidden from the model
+  {"type": "message", "id", "parent", "message": {...}, "turn"?: true, "note"?: true}
+  {"type": "compaction", "id", "parent", "summary": str, "keep": message id | None}
+  {"type": "prune", "ids": [message id, ...]}          # tool outputs hidden from the model
+  {"type": "head", "to": node id | None, "reason": "rewind"}
+  {"type": "checkpoint", "turn": message id, "phase": "before" | "after", "commit": str}
+  {"type": "restore", "id", "target": str, "pre": str, "paths": [...], "turns": [...],
+   "redo"?: restore id}                                # files put back (core/checkpoints.py)
+Older files have no ids: their entries form one branch, compaction's ``first_kept`` and
+prune's ``indices`` are positions in it, and they get ids "L0", "L1"… when read.
 A sidecar ``<id>.meta.json`` holds title/workspace/model for fast listing.
 
 Several processes can open the same session (the web UI, a subagent server started by
@@ -17,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -93,6 +105,17 @@ class SessionBusy(RuntimeError):
         )
 
 
+class SessionGone(KeyError):
+    """The session was deleted (by another process) after this copy was opened."""
+
+    def __init__(self, sid: str) -> None:
+        super().__init__(sid)
+        self.sid = sid
+
+    def __str__(self) -> str:
+        return f"session {self.sid} was deleted; start a new session"
+
+
 class SessionLock:
     """An exclusive claim on a session for the duration of a turn."""
 
@@ -111,7 +134,34 @@ class SessionLock:
 @dataclass
 class Compaction:
     summary: str
-    first_kept: int
+    first_kept: int  # position in the active branch
+
+
+@dataclass
+class _Node:
+    parent: str | None
+    message: Message | None = None  # None: a compaction
+    summary: str = ""
+    keep: str | None = None  # a compaction's first kept message (None: everything before it)
+    turn: bool = False  # a user message that started a turn (where a rewind can go)
+    note: bool = False  # a note ToolLoom wrote for the model (after an undo or a rewind)
+
+
+@dataclass
+class Turn:
+    """A user message that started a turn on the active branch."""
+
+    index: int  # position in Session.messages
+    id: str
+    message: Message
+
+
+# Prompts the agent writes as user messages (agent.py); they never start a turn.
+_NOT_TURNS = ("[Your previous reply hit the output token limit", "[Step limit reached")
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:12]
 
 
 @dataclass
@@ -119,18 +169,29 @@ class Session:
     id: str
     path: Path
     meta: dict[str, Any]
-    messages: list[Message] = field(default_factory=list)
+    messages: list[Message] = field(default_factory=list)  # the active branch
     compaction: Compaction | None = None
-    pruned: set[int] = field(default_factory=set)
+    pruned: set[int] = field(default_factory=set)  # positions in the active branch
     size: int = 0  # bytes of the transcript this copy has seen (its own writes included)
+    ids: list[str] = field(default_factory=list)  # node id of each message in `messages`
+    head: str | None = None
+    # Checkpoint and restore entries, in file order (see core/checkpoints.py).
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    _nodes: dict[str, _Node] = field(default_factory=dict, repr=False)
+    _pruned_ids: set[str] = field(default_factory=set, repr=False)
 
     @property
     def workspace(self) -> Path:
         return Path(self.meta["workspace"])
 
     def _write(self, entry: dict[str, Any]) -> None:
+        line = json.dumps(entry, ensure_ascii=False, default=str)
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate (from a client or a tool): escape it
+            line = json.dumps(entry, default=str)
         with open(self.path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            fh.write(line + "\n")
             fh.flush()
             self.size = fh.tell()
 
@@ -141,9 +202,22 @@ class Session:
         except OSError:
             return False
 
-    def append(self, message: Message) -> int:
+    def append(self, message: Message, *, turn: bool = False, note: bool = False) -> int:
+        """Add a message at the head. ``turn``: a user message starting a turn."""
+        nid = _new_id()
+        entry: dict[str, Any] = {
+            "type": "message", "id": nid, "parent": self.head, "ts": time.time(),
+            "message": message.to_dict(),
+        }
+        if turn:
+            entry["turn"] = True
+        if note:
+            entry["note"] = True
+        self._write(entry)  # first: if it fails, this copy still matches the file
+        self._nodes[nid] = _Node(self.head, message, turn=turn, note=note)
+        self.head = nid
         self.messages.append(message)
-        self._write({"type": "message", "ts": time.time(), "message": message.to_dict()})
+        self.ids.append(nid)
         if message.role == "user" and not self.meta.get("title"):
             self.update_meta(title=_title(message.content))
         else:
@@ -151,22 +225,160 @@ class Session:
         return len(self.messages) - 1
 
     def add_compaction(self, summary: str, first_kept: int) -> None:
+        keep = self.ids[first_kept] if first_kept < len(self.ids) else None
+        nid = _new_id()
+        self._write({"type": "compaction", "id": nid, "parent": self.head, "ts": time.time(),
+                     "summary": summary, "keep": keep})
+        self._nodes[nid] = _Node(self.head, summary=summary, keep=keep)
+        self.head = nid
         self.compaction = Compaction(summary, first_kept)
-        self._write(
-            {"type": "compaction", "ts": time.time(), "summary": summary, "first_kept": first_kept}
-        )
 
     def add_pruned(self, indices: set[int]) -> None:
         new = indices - self.pruned
         if new:
+            ids = sorted(self.ids[i] for i in new)
+            self._write({"type": "prune", "ts": time.time(), "ids": ids})
             self.pruned |= new
-            self._write({"type": "prune", "ts": time.time(), "indices": sorted(new)})
+            self._pruned_ids.update(ids)
+
+    # -- the tree ----------------------------------------------------------------------
+
+    def turns(self) -> list[Turn]:
+        """The turns of the active branch, oldest first."""
+        return [
+            Turn(i, nid, m) for i, (nid, m) in enumerate(zip(self.ids, self.messages, strict=True))
+            if self._nodes[nid].turn
+        ]
+
+    def describe(self, index: int) -> dict[str, Any]:
+        """The node id of ``messages[index]`` and whether it started a turn or is a
+        note ToolLoom wrote (interfaces show notes differently)."""
+        nid = self.ids[index]
+        node = self._nodes[nid]
+        return {"id": nid, "turn": node.turn, "note": node.note}
+
+    def node_parent(self, nid: str) -> str | None:
+        return self._nodes[nid].parent
+
+    def move_head(self, to: str | None, reason: str) -> None:
+        """Make ``to`` (a node id, or None for an empty conversation) the head. The
+        messages after it stay in the file, on a branch that is no longer active."""
+        if to is not None and to not in self._nodes:
+            raise KeyError(to)
+        self._write({"type": "head", "ts": time.time(), "to": to, "from": self.head,
+                     "reason": reason})
+        self.head = to
+        self._rebuild()
+        self.update_meta()
+
+    def add_checkpoint(self, entry: dict[str, Any]) -> None:
+        """Record a checkpoint or restore entry (see core/checkpoints.py)."""
+        entry = {**entry, "ts": time.time()}
+        self._write(entry)
+        self.checkpoints.append(entry)
+
+    def _rebuild(self) -> None:
+        """Derive messages, compaction and pruned for the active branch."""
+        path: list[tuple[str, _Node]] = []
+        nid, seen = self.head, set()
+        # An unknown parent (a damaged line) or a cycle ends the branch there instead of
+        # making the whole session unreadable.
+        while nid is not None and nid in self._nodes and nid not in seen:
+            seen.add(nid)
+            node = self._nodes[nid]
+            path.append((nid, node))
+            nid = node.parent
+        path.reverse()
+        self.messages, self.ids, self.compaction = [], [], None
+        for nid, node in path:
+            if node.message is not None:
+                self.messages.append(node.message)
+                self.ids.append(nid)
+            else:  # the newest compaction on the branch applies
+                kept = len(self.ids)
+                if node.keep is not None and node.keep in self.ids:
+                    kept = self.ids.index(node.keep)
+                self.compaction = Compaction(node.summary, kept)
+        self.pruned = {i for i, nid in enumerate(self.ids) if nid in self._pruned_ids}
+
+    def _load(self, entry: dict[str, Any], legacy: list[int]) -> None:
+        """Apply one transcript entry while reading. ``legacy`` counts the old-format
+        nodes seen so far (they get the ids "L0", "L1"…)."""
+        kind = entry.get("type")
+        if kind in ("message", "compaction"):
+            nid = entry.get("id")
+            if nid is None:  # an old linear file: the node continues the head
+                nid, parent = f"L{legacy[0]}", self.head
+                legacy[0] += 1
+            else:
+                parent = entry.get("parent")
+            if not isinstance(nid, str) or not isinstance(parent, (str, type(None))):
+                raise TypeError("node ids must be strings")
+            if kind == "message":
+                message = Message.from_dict(entry["message"])
+                if (message.role not in ("user", "assistant", "tool")
+                        or not isinstance(message.content, str)):
+                    raise TypeError("not a message")
+                if "id" in entry:
+                    turn = bool(entry.get("turn"))
+                else:  # older files didn't mark turns: any user message but our own
+                    turn = message.role == "user" and not message.content.startswith(_NOT_TURNS)
+                self._nodes[nid] = _Node(parent, message, turn=turn, note=bool(entry.get("note")))
+            else:
+                keep = entry.get("keep")
+                if "id" not in entry:  # first_kept is a position on the (linear) branch
+                    self._rebuild()
+                    first = int(entry.get("first_kept", 0))
+                    keep = self.ids[first] if first < len(self.ids) else None
+                if not isinstance(entry["summary"], str):
+                    raise TypeError("not a summary")
+                self._nodes[nid] = _Node(parent, summary=entry["summary"], keep=keep)
+            self.head = nid
+        elif kind == "prune":
+            if "ids" in entry:
+                self._pruned_ids.update(i for i in entry["ids"] if isinstance(i, str))
+            else:
+                self._rebuild()
+                self._pruned_ids.update(
+                    self.ids[i] for i in entry.get("indices", [])
+                    if isinstance(i, int) and 0 <= i < len(self.ids)
+                )
+        elif kind == "head":
+            to = entry.get("to")
+            if to is None or (isinstance(to, str) and to in self._nodes):
+                self.head = to
+        elif kind in ("checkpoint", "restore") and _valid_checkpoint(entry):
+            self.checkpoints.append(entry)
 
     def update_meta(self, **changes: Any) -> None:
         self.meta.update(changes)
         self.meta["updated"] = time.time()
         self.meta["message_count"] = len(self.messages)
-        _write_atomic(self.path.with_suffix(".meta.json"), json.dumps(self.meta, indent=2))
+        try:
+            _write_atomic(self.path.with_suffix(".meta.json"), json.dumps(self.meta, indent=2))
+        except OSError:  # locked by a scanner or a sync client: the next update writes it
+            pass
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _valid_checkpoint(entry: dict[str, Any]) -> bool:
+    """A checkpoint or restore entry whose fields have the types the code relies on.
+    Commits must be git object ids: they are passed to git as arguments."""
+    def commit(value: Any, optional: bool = False) -> bool:
+        return (optional and value is None) or (
+            isinstance(value, str) and _COMMIT.fullmatch(value) is not None)
+
+    def strings(value: Any) -> bool:
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+    if entry["type"] == "checkpoint":
+        return isinstance(entry.get("turn"), str) and commit(entry.get("commit"))
+    return (isinstance(entry.get("id"), str) and commit(entry.get("target"))
+            and commit(entry.get("pre")) and commit(entry.get("post"), True)
+            and strings(entry.get("paths", [])) and strings(entry.get("turns", []))
+            and isinstance(entry.get("redo"), (str, type(None))))
 
 
 def _title(text: str) -> str:
@@ -223,7 +435,10 @@ class SessionStore:
     def repair(self, session: Session) -> None:
         """Bring ``session`` up to date and close what a crashed writer left open (a
         torn last line, tool calls without results). Call it only while holding the
-        session's lock (see ``claim``): it writes the transcript."""
+        session's lock (see ``claim``): it writes the transcript. Raises SessionGone if
+        the session was deleted: appending would bring back half a transcript."""
+        if not session.path.exists():
+            raise SessionGone(session.id)
         if session.stale():
             self._read(session)
         with session.path.open("rb") as fh:
@@ -242,22 +457,30 @@ class SessionStore:
 
     def _read_meta(self, session: Session) -> dict[str, Any]:
         path = session.path.with_suffix(".meta.json")
+        error: Exception = KeyError(session.id)
         for attempt in range(_RETRIES):
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError, PermissionError):
-                # Half written (by an older version), or being replaced (Windows)
-                if attempt == _RETRIES - 1:
-                    if session.meta:
-                        return session.meta  # keep the copy we have
-                    raise
+                meta = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and isinstance(meta.get("workspace"), str):
+                    return meta
+            except (json.JSONDecodeError, UnicodeDecodeError, PermissionError) as exc:
+                error = exc  # half written (by an older version), or being replaced (Windows)
+            except OSError:
+                break  # gone: retrying won't bring it back
+            if attempt < _RETRIES - 1:
                 time.sleep(_RETRY_DELAY)
-        raise AssertionError("unreachable")
+        if session.meta:
+            return session.meta  # keep the copy we have
+        # Without its metadata a session has no workspace to run in. Missing, or not a
+        # session's metadata: report it as unknown (the transcript stays untouched).
+        raise error
 
     def _read(self, session: Session) -> None:
         path = session.path
         session.meta = self._read_meta(session)
-        session.messages, session.compaction, session.pruned = [], None, set()
+        session.head = None
+        session._nodes, session._pruned_ids, session.checkpoints = {}, set(), []
+        legacy = [0]
         with path.open("rb") as fh:
             for line in fh:
                 if not line.strip():
@@ -266,16 +489,17 @@ class SessionStore:
                     entry = json.loads(line)
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue  # tolerate a torn final line
-                kind = entry.get("type")
-                if kind == "message":
-                    session.messages.append(Message.from_dict(entry["message"]))
-                elif kind == "compaction":
-                    session.compaction = Compaction(entry["summary"], entry["first_kept"])
-                elif kind == "prune":
-                    session.pruned |= set(entry["indices"])
+                if isinstance(entry, dict):
+                    try:
+                        session._load(entry, legacy)
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        continue  # a damaged entry is skipped, not the whole session
             session.size = fh.tell()
+        session._rebuild()
 
     def _lock_path(self, sid: str) -> Path:
+        if not sid or Path(sid).name != sid:  # "..\x" must never reach a path join
+            raise KeyError(sid)
         return self.root / f"{sid}.lock"
 
     def claim(self, sid: str, *, wait: bool = True) -> SessionLock | None:
@@ -284,17 +508,27 @@ class SessionStore:
         briefly (``wait=False``: a single attempt)."""
         if not _CAN_LOCK:
             return SessionLock(None)
-        fd = os.open(self._lock_path(sid), os.O_RDWR | os.O_CREAT, 0o644)
+        fd, denied = None, None
         for attempt in range(_RETRIES if wait else 1):
             if attempt:
                 time.sleep(_RETRY_DELAY)
+            if fd is None:
+                try:
+                    fd = os.open(self._lock_path(sid), os.O_RDWR | os.O_CREAT, 0o644)
+                except PermissionError as exc:  # Windows: another process is deleting it
+                    denied = exc
+                    continue
             if _try_lock(fd):
                 return SessionLock(fd)
+        if fd is None:
+            raise denied  # type: ignore[misc]
         os.close(fd)
         return None
 
     def busy(self, sid: str) -> bool:
         """True while some process (this one included) is running a turn of the session."""
+        if not sid or Path(sid).name != sid:
+            return False
         if not _CAN_LOCK or not self._lock_path(sid).exists():
             return False
         try:
@@ -315,10 +549,16 @@ class SessionStore:
         metas = []
         for path in self.root.glob("*.meta.json"):
             try:
-                metas.append(json.loads(path.read_text()))
-            except (OSError, json.JSONDecodeError):
+                meta = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
                 continue
-        return sorted(metas, key=lambda m: m.get("updated", 0), reverse=True)
+            if isinstance(meta, dict):
+                metas.append(meta)
+        def updated(meta: dict[str, Any]) -> float:
+            value = meta.get("updated")
+            return value if isinstance(value, (int, float)) else 0
+
+        return sorted(metas, key=updated, reverse=True)
 
     def delete(self, sid: str) -> None:
         """Delete a session. Raises SessionBusy while a process is running it."""

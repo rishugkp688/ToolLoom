@@ -49,6 +49,8 @@ class ServerSpec:
     mode: str = "code"  # "code" | "direct"
     prefix: bool = True  # direct tools are named server__tool
     timeout: float = 300.0
+    # seconds to start and list tools: a server that never answers must not hang the session
+    startup_timeout: float = 30.0
     instance: Any = None  # an in-process FastMCP / low-level Server
 
     @classmethod
@@ -134,12 +136,23 @@ class Connection:
     async def _run(self) -> None:
         try:
             async with AsyncExitStack() as stack:
-                self.session = await self._open(stack)
-                await self.refresh()
+                _check(self.spec)  # before asyncio.timeout() reads startup_timeout
+                limit = self.spec.startup_timeout or None
+                deadline = asyncio.timeout(limit)
+                try:
+                    async with deadline:
+                        self.session = await self._open(stack)
+                        await self.refresh()
+                except TimeoutError:
+                    if not deadline.expired():  # a timeout of the server's own, say
+                        raise
+                    raise TimeoutError(f"no answer within {limit:g} s of starting") from None
                 self._ready.set()
                 await self._stop.wait()
         except Exception as exc:  # noqa: BLE001
-            self.error = f"{type(exc).__name__}: {exc}"
+            self.error = _describe(exc)
+            if self.spec.command and self.error.endswith("Connection closed"):
+                self.error += " (the server exited; run its command in a terminal to see why)"
             log.warning("MCP server %s failed: %s", self.name, self.error)
         finally:
             self.session = None
@@ -188,10 +201,13 @@ class Connection:
 
     async def close(self) -> None:
         self._stop.set()
+        if self._task and not self._ready.is_set():  # still starting: nothing to wind down
+            self.error = self.error or "closed while starting"
+            self._task.cancel()
         if self._task:
-            try:
-                await asyncio.wait_for(self._task, 10)
-            except (TimeoutError, Exception):  # noqa: BLE001
+            # wait(), not wait_for(): a task cancelled above must not raise here
+            done, _ = await asyncio.wait({self._task}, timeout=10)
+            if not done:
                 self._task.cancel()
 
 
@@ -205,6 +221,29 @@ async def _send_cancel(session: ClientSession, request_id: int) -> None:
         await session.send_notification(types.ClientNotification(note))
     except Exception:  # noqa: BLE001 - the server may already be gone
         log.debug("could not send cancellation for request %s", request_id, exc_info=True)
+
+
+def _describe(exc: BaseException) -> str:
+    """`Type: message` of what went wrong; anyio's task groups wrap it in groups."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return f"{type(exc).__name__}: {exc}".rstrip(": ")
+
+
+def _check(spec: ServerSpec) -> None:
+    """Reject config.json mistakes (wrong types) with a message naming the key."""
+    expected: dict[str, tuple[type, ...]] = {
+        "command": (str,), "url": (str,), "cwd": (str,), "transport": (str,),
+        "args": (list,), "env": (dict,), "headers": (dict,),
+        "timeout": (int, float), "startup_timeout": (int, float),
+    }
+    for key, types_ in expected.items():
+        value = getattr(spec, key)
+        if value is not None and (not isinstance(value, types_) or isinstance(value, bool)):
+            kind = " or ".join(t.__name__ for t in types_)
+            raise ValueError(f"{key!r} must be {kind}, not {type(value).__name__}")
+    if spec.mode not in ("code", "direct"):
+        raise ValueError(f"'mode' must be \"code\" or \"direct\", not {spec.mode!r}")
 
 
 def _convert(result: types.CallToolResult) -> ToolOutput:

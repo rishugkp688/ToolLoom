@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from .base import HttpProvider, parse_json_args
+from .base import HttpProvider, guard_stream, parse_json_args
 from .types import (
     EFFORTS,
     Completion,
@@ -136,9 +136,9 @@ class AnthropicProvider(HttpProvider):
             effort=effort,
         )
         payload = {"model": model, **payload, "stream": True}
-        async for event in assemble_stream(
+        async for event in guard_stream(assemble_stream(
             self._frames(payload), name=self.name, model=model, redact=self._redact
-        ):
+        ), self.name, self._redact):
             yield event
 
     async def _frames(self, payload: dict[str, Any]) -> AsyncIterator[tuple[str, dict[str, Any]]]:
@@ -322,7 +322,8 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
 
     for m in messages:
         if m.role == "user":
-            parts = [{"type": "text", "text": m.content}] if m.content else []
+            # the API rejects empty and whitespace-only text blocks
+            parts = [{"type": "text", "text": m.content}] if m.content.strip() else []
             parts += [_image_block(i) for i in m.images]
             push("user", parts or [{"type": "text", "text": "(empty)"}])
         elif m.role == "tool":
@@ -333,10 +334,11 @@ def to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id,
                         "content": (
-                            [{"type": "text", "text": m.content or "(image)"}]
+                            [{"type": "text", "text": m.content if m.content.strip()
+                              else "(image)"}]
                             + [_image_block(i) for i in m.images]
                             if m.images
-                            else m.content or "(no output)"
+                            else m.content if m.content.strip() else "(no output)"
                         ),
                         "is_error": m.is_error,
                     }

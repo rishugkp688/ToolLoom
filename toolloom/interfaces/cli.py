@@ -11,7 +11,7 @@ from contextlib import aclosing
 from pathlib import Path
 
 from ..config import Config
-from ..core.runtime import AgentSession, Runtime
+from ..core.runtime import AgentSession, RewindError, Runtime
 from ..core.session import SessionBusy
 from ..llm.types import Image, ToolCall
 from .render import describe_call, full_call, preview, sanitize
@@ -34,6 +34,9 @@ HELP = """\
 /backend [name]      show the backends, or move this session to another one
 /effort [level]      show or set the reasoning effort: default, low, medium, high, xhigh, max
 /compact [focus]     summarise older history now
+/undo                put back the files the last turn changed (the conversation stays)
+/redo                re-apply what the last /undo put back
+/rewind [n]          go back to before your n-th message: conversation, files or both
 /tools               MCP servers and tools
 /skills              discovered skills and saved toolbox modules
 /exit                quit            (Ctrl-C stops a running turn; end a line with \\ for more)"""
@@ -81,6 +84,8 @@ class CLI:
         self.confirm = confirm
         self.live: AgentSession | None = None
         self.failed = False  # the last turn failed or stopped early (sets the -p exit code)
+        self.prefill: str | None = None  # text for the next prompt (a rewound message)
+        self.prefill_images: list[Image] = []  # and its images, sent with that prompt
 
     async def approve(self, call: ToolCall) -> bool:
         if call.name == "read":
@@ -160,6 +165,10 @@ class CLI:
                         print(_c(color, "\n".join("  │ " + line for line in body.splitlines())))
                     elif kind == "compaction":
                         print(_c(YELLOW, "↻ context compacted"))
+                    elif kind == "checkpoint" and ev.get("files"):
+                        n = len(ev["files"])
+                        print(_c(DIM, f"· {n} file{'s' * (n != 1)} changed · /undo puts "
+                                      f"{'them' if n != 1 else 'it'} back"))
                     elif kind == "notice":
                         print(_c(YELLOW, f"· {sanitize(ev['text'])}"))
                     elif kind == "error":
@@ -183,6 +192,91 @@ class CLI:
         finally:
             self._stop = False
         return final
+
+    def _yes(self, question: str, default: bool = True) -> bool:
+        answer = self.ask(_c(YELLOW, f"{question} {'[Y/n]' if default else '[y/N]'} "))
+        if answer is None:
+            return False
+        answer = answer.strip().lower()
+        return answer in ("y", "yes") or (default and answer == "")
+
+    def _show_plan(self, plan: dict) -> None:
+        marks = {"restore": "~", "create": "+", "delete": "-"}
+        for c in plan["changes"]:
+            print(f"  {marks[c['action']]} {sanitize(c['path'])}")
+        if plan["drift"]:
+            print(_c(YELLOW, "  edited since the agent changed them (those edits will be lost): "
+                             + sanitize(", ".join(plan["drift"]))))
+        for w in plan["warnings"]:
+            print(_c(YELLOW, f"  {sanitize(w)}"))
+
+    def _report(self, result: dict) -> None:
+        for f in result.get("failed", []):
+            print(_c(RED, f"  not put back: {sanitize(f)}"))
+        print(_c(DIM, "done"))
+
+    async def restore(self, cmd: str, arg: str) -> None:
+        """/undo, /redo and /rewind [n]: preview, confirm, apply."""
+        live = self.live
+        assert live
+        if cmd in ("undo", "redo"):
+            act = live.undo if cmd == "undo" else live.redo
+            plan = await act(preview=True)
+            if not plan["changes"]:
+                print("no files to put back")
+                return
+            print(f"{cmd} would change:")
+            self._show_plan(plan)
+            if self._yes(f"{cmd}?"):
+                self._report(await act(expect=plan["changes"]))
+            return
+        turns = live.turns()
+        if not turns:
+            print("nothing to rewind to")
+            return
+        if not arg:
+            for n, t in enumerate(turns, 1):
+                text = " ".join(t["content"].split())
+                note = _c(DIM, "  (files undone)") if t["undone"] else ""
+                print(f"  {n:>3}  {sanitize(text[:90])}{note}")
+            arg = (self.ask("rewind to before message # (empty: cancel) ") or "").strip()
+            if not arg:
+                return
+        try:
+            turn = turns[int(arg) - 1]
+            if int(arg) < 1:
+                raise IndexError
+        except (ValueError, IndexError):
+            print(_c(RED, f"pick a message from 1 to {len(turns)}"))
+            return
+        mode = (self.ask("rewind [b]oth conversation and files, [c]onversation only, "
+                         "[f]iles only? [B/c/f] ") or "").strip().lower()[:1] or "b"
+        if mode not in "bcf":
+            print("cancelled")
+            return
+        options = {"conversation": mode in "bc", "files": mode in "bf"}
+        plan = await live.rewind(turn["id"], preview=True, **options)
+        if options["files"]:
+            if plan["changes"]:
+                print("files to put back:")
+            elif not plan["warnings"]:
+                print("no files to put back")
+        elif plan["changes"]:
+            print("these files keep their later changes:")
+        self._show_plan(plan)
+        if not self._yes("rewind?"):
+            return
+        result = await live.rewind(turn["id"], expect=plan["changes"], **options)
+        self._report(result)
+        if options["conversation"]:
+            self.prefill = result["text"]
+            self.prefill_images = [Image(i["media_type"], i["data"])
+                                   for i in result.get("images") or []]
+            n = len(self.prefill_images)
+            extra = f" (with its {n} image{'s' * (n != 1)})" if n else ""
+            print(_c(DIM, f"rewound; your message is back at the prompt to edit and send{extra}"))
+        else:
+            print(_c(DIM, "files put back"))
 
     async def switch_backend(self, name: str) -> None:
         """No name: list the backends. With one: run this session's model on that
@@ -283,8 +377,15 @@ class CLI:
                 event = await live.compact(arg or None)
             except SessionBusy as exc:
                 print(_c(RED, f"✗ {exc}"))
+            except Exception as exc:  # noqa: BLE001 - e.g. the model call failed
+                print(_c(RED, sanitize(f"✗ compaction failed: {exc}")))
             else:
                 print(_c(YELLOW, "compacted") if event else "nothing to compact")
+        elif cmd in ("undo", "redo", "rewind"):
+            try:
+                await self.restore(cmd, arg)
+            except (RewindError, SessionBusy) as exc:
+                print(_c(RED, f"✗ {sanitize(str(exc))}"))
         elif cmd == "tools":
             for s in live.hub.summary():
                 error = sanitize(f"error: {s['error']}")
@@ -303,9 +404,24 @@ class CLI:
         return True
 
 
-def _read_input() -> str | None:
+def _read_input(prefill: str | None = None) -> str | None:
     lines = []
     prompt = _c(BOLD, "› ")
+    if prefill:
+        try:
+            import readline
+        except ImportError:  # Windows: no pre-filled line; an empty line sends it again
+            print(_c(DIM, "(Enter sends it again as is)\n") + sanitize(prefill))
+            try:
+                line = input(prompt)
+            except EOFError:
+                return None
+            return line or prefill
+        readline.set_startup_hook(lambda: readline.insert_text(prefill.replace("\n", " ")))
+        try:
+            return _read_input()
+        finally:
+            readline.set_startup_hook()
     while True:
         try:
             line = input(prompt)
@@ -335,7 +451,11 @@ def run_cli(
     except ImportError:
         pass
     with asyncio.Runner() as runner:
-        runtime = Runtime(config)
+        try:
+            runtime = Runtime(config)
+        except ValueError as exc:  # e.g. a default provider that isn't configured
+            print(_c(RED, sanitize(f"error: {exc}")), file=sys.stderr)
+            return 2
         cli = CLI(runtime, workspace=workspace, model=model, confirm=confirm, effort=effort)
         try:
             try:
@@ -343,6 +463,9 @@ def run_cli(
             except KeyError:
                 print(_c(RED, f"no session {resume}"), file=sys.stderr)
                 return 2
+            except (OSError, ValueError) as exc:  # e.g. a workspace that can't be created
+                print(_c(RED, sanitize(f"cannot open the session: {exc}")), file=sys.stderr)
+                return 1
             if prompt is not None:
                 try:
                     attached = [Image.from_file(p) for p in images or []]
@@ -353,6 +476,10 @@ def run_cli(
                     runner.run(cli.turn(prompt, attached))
                 except KeyboardInterrupt:
                     return 130
+                except Exception as exc:  # noqa: BLE001 - as in the REPL: a message, not a trace
+                    print(_c(RED, sanitize(f"error: {type(exc).__name__}: {exc}")),
+                          file=sys.stderr)
+                    return 1
                 return 1 if cli.failed else 0
             effort_label = f" · effort {cli.live.agent.effort}" if cli.live.agent.effort else ""
             backend = runtime.gateway.backend(cli.live.agent.model)
@@ -361,7 +488,10 @@ def run_cli(
             interrupted = False
             while True:
                 try:
-                    text = _read_input()
+                    # Cleared first: Ctrl-C at a pre-filled prompt drops it.
+                    prefill, images = cli.prefill, cli.prefill_images
+                    cli.prefill, cli.prefill_images = None, []
+                    text = _read_input(prefill)
                 except KeyboardInterrupt:
                     if interrupted:
                         break
@@ -376,10 +506,12 @@ def run_cli(
                     continue
                 try:
                     if text.startswith("/"):
+                        if images:
+                            print(_c(DIM, "(the rewound message's images were dropped)"))
                         if not runner.run(cli.command(text)):
                             break
                     else:
-                        runner.run(cli.turn(text))
+                        runner.run(cli.turn(text, images or None))
                 except KeyboardInterrupt:
                     print(_c(YELLOW, "\n[interrupted]"))
                 except Exception as exc:  # noqa: BLE001

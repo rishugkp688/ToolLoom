@@ -102,8 +102,11 @@ asyncio.run(main())
 Useful methods on the `AgentSession` that `open()` returns: `run(text, images=None)`,
 `agent.steer(text, images=None)` (returns `False` when it couldn't be queued), `compact(focus=None)`, `set_model(model)`,
 `set_effort(level)` (`None` or `"default"` for the provider's default),
-`effort_info()` (the levels the model accepts and the one actually sent), `info()`
-and `kernel.restart()`. Pass `approve=` to `open()` to confirm tool calls and
+`effort_info()` (the levels the model accepts and the one actually sent), `info()`,
+`kernel.restart()`, and `turns()`, `undo()`, `redo()` and `rewind(turn_id, …)` (each
+takes `preview=True` to report the file changes without making them; see
+[Undo and rewind](architecture.md#undo-and-rewind)). They raise
+`toolloom.core.runtime.RewindError` when there is nothing to do. Pass `approve=` to `open()` to confirm tool calls and
 `effort=` to pick a level. Resume a session with `runtime.open(session_id)`. A session
 another process is running opens read-only: `info()["external"]` is true, and `run()` and
 `compact()` raise `toolloom.core.session.SessionBusy` until that turn ends.
@@ -140,7 +143,9 @@ report comes back to the caller. It has three tools:
   status, step and token counts, the files it created, modified or deleted, and the
   Python runs it made (each with its `call_id`, so `transcript` can show that check's
   real output). Pass `session_id` back to continue the same session; its history, model (unless
-  `model_id` is given) and kernel state are kept (the 8 most recently used sessions stay warm). Without
+  `model_id` is given) and kernel state are kept (the 8 most recently used sessions stay warm; one idle for 15 minutes, or
+  `TOOLLOOM_SUBAGENT_IDLE` seconds, is closed and its kernel ended, but its history
+  still resumes). Without
   `workspace_dir` the subagent works in the calling ToolLoom session's folder, or for
   other clients in the server's folder; a relative `workspace_dir` is resolved
   against that folder.
@@ -175,7 +180,10 @@ structured content, so a caller never has to parse prose. In Code Mode it's a di
   Paths are relative to the workspace. The scan skips `.git`, `.toolloom`,
   `node_modules`, virtualenvs and caches, and stops comparing in a workspace with more than
   20,000 files (then only `write`/`edit` calls are listed). Parallel delegations
-  sharing a folder see each other's changes.
+  sharing a folder are kept apart by what each one's `write`/`edit` calls and Python
+  cells changed (the kernel records its own file writes); changes made by `sh()`,
+  `bg()` or scripts in a shared folder can still be credited to the wrong one, so give
+  parallel tasks their own folders when that matters.
 - `commands` lists the last 20 Python runs.
 
 **Failures.** A failed delegation is an MCP error result (`isError: true`), and in Code
@@ -189,8 +197,8 @@ Mode it raises `ToolError` with the text report. Its `error` always has the same
 ```
 
 - `stage` is `model_call` (the provider refused or failed), `agent` (an unexpected
-  failure inside ToolLoom, `code: internal`) or `start` (`delegate_parallel` only: a
-  task that couldn't start, `code: invalid_request`).
+  failure inside ToolLoom, `code: internal`) or `start` (a task that couldn't start,
+  say a bad `workspace_dir` or `session_id`, `code: invalid_request`).
 - For model calls, `code` is one of `auth`, `rate_limit`, `not_found`, `context_overflow`,
   `server`, `connection`, `bad_request` or `provider`.
 - `retryable` says whether the same call can succeed later, and `hint` says what to fix

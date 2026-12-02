@@ -10,7 +10,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .base import HttpProvider, parse_json_args
+from .base import HttpProvider, guard_stream, parse_json_args
 from .types import (
     Completion,
     Image,
@@ -81,6 +81,20 @@ class OpenAIProvider(HttpProvider):
         max_tokens: int | None = None,
         effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        # Built outside the guard: a bug in our own conversion is not a provider error.
+        payload = self._payload(model, system, messages, tools, max_tokens, effort)
+        async for event in guard_stream(self._parse(model, payload), self.name, self._redact):
+            yield event
+
+    def _payload(
+        self,
+        model: str,
+        system: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        max_tokens: int | None,
+        effort: str | None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
             "messages": to_openai_messages(system, messages),
@@ -103,7 +117,9 @@ class OpenAIProvider(HttpProvider):
             payload["max_tokens"] = max_tokens
         if effort:
             payload["reasoning_effort"] = effort
+        return payload
 
+    async def _parse(self, model: str, payload: dict[str, Any]) -> AsyncIterator[StreamEvent]:
         text: list[str] = []
         reasoning: list[str] = []
         calls: dict[int, dict[str, str]] = {}
@@ -119,6 +135,8 @@ class OpenAIProvider(HttpProvider):
             try:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):  # a keep-alive or a non-standard ping
                 continue
             if chunk.get("error"):
                 raise ProviderError(f"{self.name}: {self._redact(json.dumps(chunk['error']))}")

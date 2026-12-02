@@ -53,6 +53,13 @@ async def test_delegate_reports_and_continues(make_runtime, workspace):
 
         bad = await client.call_tool("delegate", {"task": "x", "session_id": "nope"})
         assert bad.isError and "unknown session_id" in _text(bad)
+        # The same structured outcome delegate_parallel gives, not a bare tool error.
+        out = bad.structuredContent
+        assert out["status"] == "failed" and out["error"]["stage"] == "start"
+        assert "next step:" in _text(bad)
+        missing = await client.call_tool("delegate", {"task": "x", "workspace_dir": "missing"})
+        assert missing.isError and missing.structuredContent["status"] == "failed"
+        assert "is not a folder" in missing.structuredContent["error"]["message"]
 
 
 async def test_delegate_step_limit_and_depth(make_runtime, workspace):
@@ -66,6 +73,7 @@ async def test_delegate_step_limit_and_depth(make_runtime, workspace):
         # The step limit still ends with a progress report, and the wrap-up turn's own
         # tool call is recorded but never run.
         assert out["status"] == "stopped" and out["report"] == "Read the folder; nothing else left."
+        assert out["work"]["steps"] == 1  # the wrap-up report isn't counted as a step
         msgs = rt.live[out["session_id"]].session.messages
         assert msgs[-2].content.startswith("[Step limit reached")
         assert msgs[-1].role == "assistant"
@@ -337,6 +345,52 @@ async def test_parallel_delegations_keep_their_file_changes_apart(make_runtime, 
     await rt.aclose()
 
 
+async def test_parallel_delegations_in_one_folder_get_their_own_python_files(
+    make_runtime, workspace
+):
+    # "early" finishes while "late" is still running, after late wrote files from python
+    # (claimed when that call ended) and while late's second cell is writing more
+    # (excluded because that call is still open). Neither is credited to "early".
+    cells = {
+        "late": ["open('late1.txt','w').write('1')",
+                 "import time\nopen('late2.txt','w').write('2')\ntime.sleep(3)"],
+        "early": ["import time\ntime.sleep(1.5)\nopen('early.txt','w').write('e')"],
+    }
+
+    def reply(messages, tools):
+        task = next(m.content for m in messages if m.role == "user")
+        ran = sum(m.role == "tool" for m in messages)
+        todo = cells[task]
+        return call("python", f"{task}{ran}", code=todo[ran]) if ran < len(todo) else task
+
+    rt = make_runtime([reply] * 5)
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        result = await client.call_tool("delegate_parallel", {"tasks": ["late", "early"]})
+        late, early = result.structuredContent["result"]
+        assert early["files_changed"] == ["early.txt"]
+        assert late["files_changed"] == ["late1.txt", "late2.txt"]
+    await rt.aclose()
+
+
+async def test_idle_subagent_sessions_are_closed(make_runtime, workspace, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("TOOLLOOM_SUBAGENT_IDLE", "0.2")
+    rt = make_runtime([call("python", "p1", code="x = 1"), "done"])
+    server = create_agent_server(rt, workspace)
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        out = (await client.call_tool("delegate", {"task": "x"})).structuredContent
+        sid = out["session_id"]
+        assert sid in rt.live  # kept warm for a follow-up at first
+        await asyncio.sleep(2)
+        assert sid not in rt.live  # its kernel (and folder lock) went with it
+        rt.fake.queue("resumed")
+        again = (await client.call_tool("delegate", {"task": "more", "session_id": sid}))
+        assert again.structuredContent["session_id"] == sid  # history still resumes
+    await rt.aclose()
+
+
 async def test_transcript_is_plain_text_and_instructions_name_the_defaults(make_runtime, workspace):
     rt = make_runtime(["hi"])
     server = create_agent_server(rt, workspace)
@@ -414,3 +468,13 @@ async def test_delegate_refuses_a_session_running_in_another_process(make_runtim
         rt.fake.queue("ok")
         again = await client.call_tool("delegate", {"task": "more", "session_id": sid})
         assert not again.isError
+
+
+def test_a_non_positive_idle_limit_falls_back_to_the_default(monkeypatch):
+    from toolloom.interfaces import mcp_agent
+
+    for bad in ("0", "-5", "soon"):
+        monkeypatch.setenv("TOOLLOOM_SUBAGENT_IDLE", bad)
+        assert mcp_agent._idle_seconds() == mcp_agent.IDLE_SECONDS
+    monkeypatch.setenv("TOOLLOOM_SUBAGENT_IDLE", "0.2")
+    assert mcp_agent._idle_seconds() == 0.2

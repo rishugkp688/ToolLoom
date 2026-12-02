@@ -23,6 +23,7 @@ from ..llm.types import IMAGE_TYPES, Image
 from .kernel import Kernel
 
 MAX_LINE = 2000
+BIG_FILE = 64_000_000  # read() streams files above this size instead of loading them
 
 INSTRUCTIONS = """\
 Workspace tools. Paths are relative to the workspace root unless absolute.
@@ -103,34 +104,31 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
             return "\n".join(lines) or "(empty directory)"
         if not target.exists():
             raise FileNotFoundError(f"{path} does not exist")
+        if target.stat().st_size > BIG_FILE:  # don't load a huge log into memory
+            return _read_big(target, path, offset, limit)
+        data = target.read_bytes()
         if target.suffix.lower() in IMAGE_TYPES:
-            image = Image.from_file(target)  # raises a clear error when it's too big
+            # Typed by content, not extension: a provider rejects an image whose bytes
+            # don't match its type, and that would break the whole conversation.
+            try:
+                image = Image.from_bytes(data)  # also a clear error when it's too big
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from None
             note = f"{path}: {image.media_type}, {image.size // 1024} KB"
             return [note, _mcp_image(image.media_type, image.data)]
-        data = target.read_bytes()
         if b"\x00" in data[:8192]:
             return f"{path} is a binary file ({len(data)} bytes). Use python to inspect it."
         all_lines = data.decode("utf-8", "replace").splitlines()
-        if not all_lines:
-            return "(empty file)"
         start = max(offset, 1)
-        if start > len(all_lines):
-            return f"{path} has only {len(all_lines)} lines; offset {start} is past the end."
         chunk = all_lines[start - 1 : start - 1 + max(limit, 1)]
-        out = []
-        for n, line in enumerate(chunk, start):
-            if len(line) > MAX_LINE:
-                line = line[:MAX_LINE] + f"... [{len(line) - MAX_LINE} more chars]"
-            out.append(f"{n}\t{line}")
-        end = start + len(chunk) - 1
-        if end < len(all_lines) or start > 1:
-            out.append(f"[lines {start}-{end} of {len(all_lines)}]")
-        return "\n".join(out)
+        return _numbered(path, chunk, start, len(all_lines))
 
     @server.tool()
     def write(path: str, content: str) -> str:
         """Create or overwrite a file with `content`. Parent folders are created."""
         target = resolve(root, path)
+        if target.is_dir():
+            raise IsADirectoryError(f"{path or '.'} is a directory; give a file path")
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
         target.write_text(content, encoding="utf-8", newline="")
@@ -145,14 +143,23 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
         unless replace_all is true. Include enough surrounding context.
         """
         target = resolve(root, path)
+        if target.is_dir():
+            raise IsADirectoryError(f"{path or '.'} is a directory, not a file")
         if not target.is_file():
             raise FileNotFoundError(f"{path} does not exist")
         if not old_string:
             raise ValueError("old_string is empty; use write to create or replace a whole file")
         if old_string == new_string:
             raise ValueError("old_string and new_string are identical")
-        with target.open(encoding="utf-8", newline="") as fh:
-            text = fh.read()
+        try:
+            with target.open(encoding="utf-8", newline="") as fh:
+                text = fh.read()
+        except UnicodeDecodeError as exc:
+            # Rewriting it as UTF-8 would corrupt every other non-ASCII character in it.
+            raise ValueError(
+                f"{path} is not UTF-8 text (byte {exc.start}: {exc.reason}); edit only "
+                "changes UTF-8 files. Use python to change it in its own encoding."
+            ) from None
         # read() shows logical lines. Match those across platforms and preserve
         # every byte outside the edit, including mixed line endings.
         newline = re.compile(r"\r\n|\r|\n")
@@ -173,10 +180,13 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
             ending = newline.search(match[0]) or first_newline
             return re.sub(r"(?<!\r)\n", lambda _: ending[0], new_string) if ending else new_string
 
+        starts = [m.start() for m in pattern.finditer(text)] if replace_all else [first.start()]
         updated, count = pattern.subn(replacement, text, count=0 if replace_all else 1)
         target.write_text(updated, encoding="utf-8", newline="")
-        line = len(newline.findall(text, 0, first.start())) + 1
-        return f"Edited {path}: {count} replacement(s) at line {line}"
+        lines = [len(newline.findall(text, 0, start)) + 1 for start in starts]
+        where = f"line {lines[0]}" if len(lines) == 1 else "lines " + ", ".join(
+            map(str, lines[:20])) + (f" (+{len(lines) - 20} more)" if len(lines) > 20 else "")
+        return f"Edited {path}: {count} replacement(s) at {where}"
 
     @server.tool(structured_output=False)
     async def python(code: str, timeout: float = 120) -> Any:
@@ -197,6 +207,39 @@ def create_server(root: Path, kernel: Kernel | None = None) -> FastMCP:
 
     server.kernel = kernel  # type: ignore[attr-defined]
     return server
+
+
+def _numbered(path: str, chunk: list[str], start: int, total: int) -> str:
+    if not total:
+        return "(empty file)"
+    if start > total:
+        return f"{path} has only {total} lines; offset {start} is past the end."
+    out = []
+    for n, line in enumerate(chunk, start):
+        if len(line) > MAX_LINE:
+            line = line[:MAX_LINE] + f"... [{len(line) - MAX_LINE} more chars]"
+        out.append(f"{n}\t{line}")
+    end = start + len(chunk) - 1
+    if end < total or start > 1:
+        out.append(f"[lines {start}-{end} of {total}]")
+    return "\n".join(out)
+
+
+def _read_big(target: Path, path: str, offset: int, limit: int) -> str:
+    """read() for a file too big to load: one pass, keeping only the requested lines."""
+    start, stop = max(offset, 1), max(offset, 1) + max(limit, 1)
+    chunk, n, at_line_start = [], 1, True
+    with target.open("rb") as fh:
+        if b"\x00" in fh.read(8192):
+            size = target.stat().st_size
+            return f"{path} is a binary file ({size} bytes). Use python to inspect it."
+        fh.seek(0)
+        while piece := fh.readline(1 << 20):  # bounded: a line may be gigabytes long
+            if at_line_start and start <= n < stop:
+                chunk.append(piece[: MAX_LINE * 2].decode("utf-8", "replace").rstrip("\r\n"))
+            at_line_start = piece.endswith(b"\n")
+            n += at_line_start
+    return _numbered(path, chunk, start, n - 1 if at_line_start else n)
 
 
 def _mcp_image(media_type: str, data: str) -> McpImage:

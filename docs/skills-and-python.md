@@ -21,7 +21,7 @@ These names are always available:
 | Name | What it does |
 | --- | --- |
 | `sh(cmd, timeout=None, quiet=False, cwd=None)` | Run a shell command, print its combined output, return a result with `.code`, `.out` and `.ok`. On timeout it kills the command and everything it started and returns a failed result with the output so far |
-| `bg(cmd, name=None, cwd=None)` | Start a long-running process, logged to `.toolloom/bg/<name>.log`; returns a handle with `.tail(n)`, `.wait_for(text, timeout)`, `.stop()` (ends the command and everything it started) and `.alive` |
+| `bg(cmd, name=None, cwd=None)` | Start a long-running process, logged to `.toolloom/bg/<name>.log` (a name with capitals, odd characters or a Windows device name gets a short hash suffix, so two jobs never share a log); returns a handle with `.tail(n)`, `.wait_for(text, timeout)`, `.stop()` (ends the command and everything it started) and `.alive` |
 | `jobs()` | Every background process started in this kernel |
 | `skills()` | Every skill available here, highest priority first |
 | `skill(name)` | One skill, as a `Skill` object (see below) |
@@ -32,8 +32,9 @@ These names are always available:
 | `ROOT` | The workspace folder |
 
 A cell has a timeout (120 seconds unless the model asks for more). When a cell times
-out, the kernel restarts and its state is lost (background jobs stop too), and the
-result says so. Interrupting a turn stops the cell (it gets a `KeyboardInterrupt`)
+out it is interrupted like a stop: the kernel keeps its state and its `bg()` jobs.
+Only a cell that ignores the interrupt gets the kernel restarted (state lost,
+background jobs stopped), and the result says which happened. Interrupting a turn stops the cell (it gets a `KeyboardInterrupt`)
 but keeps the kernel's state and its `bg()` jobs, so the next cell runs at once.
 An `mcp.<server>.<tool>()` call the cell was waiting on is cancelled too. Run servers
 and watchers with `bg()` instead of waiting on them.

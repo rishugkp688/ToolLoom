@@ -21,7 +21,7 @@ function mentionize(node, text) {
   }
 }
 
-export function userBubble(text, { queued = false, onEdit, images } = {}) {
+export function userBubble(text, { queued = false, onEdit, onRewind, images } = {}) {
   const { text: body, files } = splitAttachments(text);
   const bubble = h("div.bubble");
   mentionize(bubble, body);
@@ -32,7 +32,8 @@ export function userBubble(text, { queued = false, onEdit, images } = {}) {
       h("div.prompt-row", h("span.prompt-mark", { text: "›" }), bubble,
         h("div.msg-actions",
           h("button.mini-btn", { title: "Copy", html: icon("copy", 13), onclick: () => copyText(text) }),
-          onEdit ? h("button.mini-btn", { title: "Edit & resend", html: icon("pencil", 13), onclick: () => onEdit(body) }) : null)),
+          onEdit ? h("button.mini-btn", { title: "Edit & resend", html: icon("pencil", 13), onclick: () => onEdit(body) }) : null,
+          onRewind ? h("button.mini-btn", { title: "Rewind to here", html: icon("rewind", 13), onclick: onRewind }) : null)),
       queued ? h("div.queued-note", ico("clock", 12), h("span", { text: "Queued — delivered at the next step" })) : null));
   wrap.dataset.text = text;
   return wrap;
@@ -229,15 +230,24 @@ export class TurnView {
 }
 
 /** Render a full history. Returns the TurnView for the last turn (or null). */
-export function renderHistory(thread, messages, { running, onRetry, onEdit }) {
+/** A note ToolLoom wrote for the model after an undo or a rewind. */
+export function noteView(content) {
+  const text = (content || "").replace(/^\[ToolLoom: /, "").replace(/\]$/, "");
+  return h("div.notice", { class: "notice-info" }, ico("rewind", 14), h("span", { text }));
+}
+
+export function renderHistory(thread, messages, { running, onRetry, onEdit, onRewind }) {
   const turns = [];
   let turn = null;
   const toolNames = {};
   for (const m of messages) {
-    if (m.role === "user") {
+    if (m.role === "user" && m.note) {
+      thread.append(noteView(m.content));
+    } else if (m.role === "user") {
       if ((m.content || "").startsWith(CONTINUE)) continue;
       if (turn) turns.push(turn);
-      thread.append(userBubble(m.content || "", { onEdit, images: m.images }));
+      const rewind = m.turn && onRewind ? () => onRewind(m.id, m.content) : null;
+      thread.append(userBubble(m.content || "", { onEdit, onRewind: rewind, images: m.images }));
       turn = new TurnView({ onRetry: () => onRetry(m.content) });
       turn.userText = m.content;
       thread.append(turn.el);

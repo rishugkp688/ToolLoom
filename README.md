@@ -104,8 +104,16 @@ backend served a reply. It runs on Linux, macOS and Windows. See
 | `--confirm` | Ask before each tool call except `read` |
 
 In the REPL: `/help`, `/new`, `/sessions`, `/resume <id>`, `/model [id]`, `/models [backend]`, `/backend [name]`,
-`/effort [level]`, `/compact [focus]`, `/tools`, `/skills`, `/exit`. End a line with `\` to continue it.
-Ctrl-C stops a running turn.
+`/effort [level]`, `/compact [focus]`, `/undo`, `/redo`, `/rewind [n]`, `/tools`, `/skills`, `/exit`.
+End a line with `\` to continue it. Ctrl-C stops a running turn.
+
+**Undo and rewind.** The agent works without approval prompts, so everything it does
+can be taken back. Each turn is checkpointed, including changes made from `python`,
+`sh()` and scripts, not only `write`/`edit`. `/undo` puts back the files the last
+turn changed and tells the model. `/rewind` goes back to before one of your messages
+(conversation, files, or both) and puts that message back at the prompt to edit,
+with its images re-attached to the next send. See
+[Undo and rewind](docs/architecture.md#undo-and-rewind) for what can't be undone.
 
 ## Web UI
 
@@ -119,6 +127,8 @@ server defaults. The browser also remembers your recent workspace and model.
   diffs for edits, terminal output for commands and chips for Code Mode calls.
 - Send a message while the agent is working to **steer** it; the message is
   delivered before its next step. Runs keep going if you close the tab.
+- **Rewind** from any of your messages, and `/undo` or `/redo` a turn's file
+  changes, with a preview of the files that will change.
 - Sessions that a subagent server is running (for Codex or Claude Code) show up live
   too, read-only until they finish.
 - An inspector with the session's changes and the git working tree, a file explorer,

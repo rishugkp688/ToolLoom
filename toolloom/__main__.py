@@ -95,10 +95,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.verbose:
         for noisy in ("mcp", "httpx", "mcp.server.lowlevel.server"):
             logging.getLogger(noisy).setLevel(logging.WARNING)
+    # Even with -v: botocore's debug log prints signed request headers, including the
+    # AWS session token, and urllib3's adds nothing ToolLoom's own lines don't.
+    for chatty in ("botocore", "boto3", "urllib3"):
+        logging.getLogger(chatty).setLevel(logging.INFO if args.verbose else logging.WARNING)
 
     from .config import load_config, select_backend
 
     workspace = (args.workspace or Path.cwd()).expanduser().resolve()
+    if workspace.exists() and not workspace.is_dir():
+        parser.error(f"workspace {workspace} is a file, not a folder")
 
     if args.command == "mcp-server":
         from .tools.builtin import create_server

@@ -134,11 +134,13 @@ def workspace(tmp_path: Path) -> Path:
 def make_runtime(tmp_path: Path):
     runtimes: list[Runtime] = []
 
-    def factory(replies=None, *, window: int = 100_000, servers=None, config=None, titles=False):
+    def factory(replies=None, *, window: int = 100_000, servers=None, config=None, titles=False,
+                checkpoints=False):
         fake = FakeProvider(replies or [], context_window=window)
         gateway = Gateway({"fake": fake}, default_provider="fake", default_model="fake")
         cfg = config or Config(home=tmp_path / "home")
         cfg.agent.auto_title = titles
+        cfg.checkpoints = checkpoints  # git snapshots are slow; tests that need them opt in
         rt = Runtime(cfg, gateway=gateway,
                      extra_servers=servers if servers is not None else
                      [ServerSpec(name="calc", instance=calc_server())])

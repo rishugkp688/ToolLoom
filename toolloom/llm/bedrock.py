@@ -24,6 +24,7 @@ import base64
 import dataclasses
 import json
 import os
+import re
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import aclosing
@@ -36,7 +37,7 @@ from .anthropic import (
     claude_generation,
     claude_max_tokens,
 )
-from .base import parse_json_args
+from .base import guard_stream, parse_json_args
 from .types import (
     EFFORTS,
     Completion,
@@ -260,22 +261,26 @@ class BedrockProvider:
         effort: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
         effort = self.capabilities(model).clamp(effort)
+        # The request is built here, outside the guard: a bug in our own conversion is
+        # not a malformed provider response.
         if is_claude(model):
-            inner = self._stream_claude(model, system, messages, tools, max_tokens, effort)
+            body = anthropic_payload(
+                model=model, system=system, messages=messages, tools=tools,
+                max_tokens=max_tokens or claude_max_tokens(model, self.claude_max_tokens),
+                effort=effort,
+            )
+            body["anthropic_version"] = BEDROCK_ANTHROPIC_VERSION
+            inner = self._stream_claude(model, body)
         else:
-            inner = self._stream_converse(model, system, messages, tools, max_tokens, effort)
-        async with aclosing(inner) as events:  # a stopped turn closes the worker's stream now
+            inner = self._stream_converse(
+                model, _converse_request(model, system, messages, tools, max_tokens, effort)
+            )
+        # aclosing: a stopped turn closes the worker's stream now
+        async with aclosing(guard_stream(inner, self.name)) as events:
             async for event in events:
                 yield event
 
-    async def _stream_claude(self, model, system, messages, tools, max_tokens, effort):
-        body = anthropic_payload(
-            model=model, system=system, messages=messages, tools=tools,
-            max_tokens=max_tokens or claude_max_tokens(model, self.claude_max_tokens),
-            effort=effort,
-        )
-        body["anthropic_version"] = BEDROCK_ANTHROPIC_VERSION
-
+    async def _stream_claude(self, model: str, body: dict[str, Any]):
         def call(runtime: Any) -> Iterable[dict[str, Any]]:
             response = runtime.invoke_model_with_response_stream(
                 modelId=model, body=json.dumps(body),
@@ -304,24 +309,7 @@ class BedrockProvider:
             async for event in assemble_stream(source, name=self.name, model=model):
                 yield event
 
-    async def _stream_converse(self, model, system, messages, tools, max_tokens, effort):
-        request: dict[str, Any] = {
-            "modelId": model,
-            "messages": to_converse_messages(messages, model=model, with_tools=bool(tools)),
-        }
-        if system:
-            request["system"] = [{"text": system}]
-        # without maxTokens some models stop after a few hundred tokens
-        request["inferenceConfig"] = {"maxTokens": max_tokens or converse_max_tokens(model)}
-        if tools:
-            request["toolConfig"] = {"tools": [
-                {"toolSpec": {"name": t.name, "description": t.description or t.name,
-                              "inputSchema": {"json": t.input_schema}}}
-                for t in tools
-            ]}
-        if effort:
-            request["additionalModelRequestFields"] = {"reasoning_effort": effort}
-
+    async def _stream_converse(self, model: str, request: dict[str, Any]):
         def call(runtime: Any) -> Iterable[dict[str, Any]]:
             return runtime.converse_stream(**request)["stream"]
 
@@ -400,7 +388,10 @@ class BedrockProvider:
         self, call: Callable[[Any], Iterable[dict[str, Any]]]
     ) -> AsyncIterator[dict[str, Any]]:
         """Run a blocking boto3 stream in a thread and yield its events here."""
-        runtime, _ = await asyncio.to_thread(self._clients)
+        try:
+            runtime, _ = await asyncio.to_thread(self._clients)
+        except Exception as exc:  # noqa: BLE001 - e.g. ProfileNotFound: a bad AWS_PROFILE
+            raise self._error(exc) from exc
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         stopped = threading.Event()
@@ -472,7 +463,9 @@ class BedrockProvider:
             )
         if kind == "NoRegionError":
             return ProviderError(f"{self.name}: no AWS region; set AWS_REGION", code="bad_request")
-        return ProviderError(f"{self.name}: {kind}: {exc}", retryable=True, code="connection")
+        # e.g. ProxyConnectionError names the proxy URL, which may carry user:password@
+        text = re.sub(r"(//)[^/@\s\"']+@", r"\1***@", str(exc))
+        return ProviderError(f"{self.name}: {kind}: {text}", retryable=True, code="connection")
 
     async def aclose(self) -> None:
         for client in (self._runtime, self._control):
@@ -502,6 +495,29 @@ def _image(image: Image) -> dict[str, Any]:
     return {"image": {"format": fmt, "source": {"bytes": base64.b64decode(image.data)}}}
 
 
+def _converse_request(
+    model: str, system: str, messages: list[Message], tools: list[ToolSpec],
+    max_tokens: int | None, effort: str | None,
+) -> dict[str, Any]:
+    request: dict[str, Any] = {
+        "modelId": model,
+        "messages": to_converse_messages(messages, model=model, with_tools=bool(tools)),
+    }
+    if system:
+        request["system"] = [{"text": system}]
+    # without maxTokens some models stop after a few hundred tokens
+    request["inferenceConfig"] = {"maxTokens": max_tokens or converse_max_tokens(model)}
+    if tools:
+        request["toolConfig"] = {"tools": [
+            {"toolSpec": {"name": t.name, "description": t.description or t.name,
+                          "inputSchema": {"json": t.input_schema}}}
+            for t in tools
+        ]}
+    if effort:
+        request["additionalModelRequestFields"] = {"reasoning_effort": effort}
+    return request
+
+
 def to_converse_messages(
     messages: list[Message], *, model: str, with_tools: bool = True
 ) -> list[dict[str, Any]]:
@@ -517,10 +533,10 @@ def to_converse_messages(
 
     for m in messages:
         if m.role == "user":
-            parts = [{"text": m.content}] if m.content else []
+            parts = [{"text": m.content}] if m.content.strip() else []  # no blank blocks
             push("user", parts + [_image(i) for i in m.images] or [{"text": "(empty)"}])
         elif m.role == "tool":
-            body = m.content or ("(image)" if m.images else "(no output)")
+            body = m.content if m.content.strip() else ("(image)" if m.images else "(no output)")
             if not with_tools:
                 push("user", [{"text": f"[result of {m.name or 'tool'}]\n{body}"}])
                 continue

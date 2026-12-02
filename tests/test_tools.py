@@ -64,6 +64,12 @@ async def test_edit_requires_unique_match(workspace):
         out = await hub.call("edit", {"path": "f.txt", "old_string": "a", "new_string": "b",
                                       "replace_all": True})
         assert not out.is_error and (workspace / "f.txt").read_text() == "b\nb\n"
+        (workspace / "g.txt").write_text("x\nkeep\nx\n")
+        out = await hub.call("edit", {"path": "g.txt", "old_string": "x", "new_string": "y",
+                                      "replace_all": True})
+        assert "2 replacement(s) at lines 1, 3" in out.text
+        out = await hub.call("edit", {"path": "g.txt", "old_string": "keep", "new_string": "k"})
+        assert "1 replacement(s) at line 2" in out.text
     finally:
         await hub.close()
         await kernel.close()
@@ -88,13 +94,53 @@ async def test_kernel_state_persists_and_echoes_last_expression(workspace):
         await k.close()
 
 
-async def test_kernel_timeout_restarts_with_partial_output(workspace):
+async def test_kernel_timeout_interrupts_and_keeps_state(workspace):
     k = Kernel(workspace)
     try:
         await k.execute("keep = 1")
+        await k.execute(f"job = bg({sleep_cmd(30)!r}, name='server')")
         out, err = await k.execute("print('before', flush=True)\nimport time\ntime.sleep(30)",
                                    timeout=1.5)
-        assert err and "before" in out and "timed out" in out
+        assert err and "before" in out and "timed out" in out and "were kept" in out
+        out, err = await k.execute("'keep' in globals(), job.alive")
+        assert out == "(True, True)\n"  # a slow cell no longer takes down a dev server
+        await k.execute("job.stop()")
+    finally:
+        await k.close()
+
+
+async def test_kernel_reports_the_files_a_cell_changes(workspace):
+    import os
+
+    (workspace / "old.txt").write_text("x")
+    (workspace / "read.txt").write_text("x")
+    k = Kernel(workspace)
+    try:
+        code = (
+            "import os, pathlib\nopen('a.txt', 'w').write('1')\n"
+            "pathlib.Path('b.txt').write_text('2')\nopen('read.txt').read()\n"
+            "os.rename('old.txt', 'new.txt')\nsh('echo x> shell.txt')"
+        )
+        out, failed = await k.execute(code)
+        assert not failed, out
+        names = {os.path.basename(p) for p in k.take_touched()}
+        # Python's own writes, removes and renames; not reads, not subprocesses
+        assert names == {"a.txt", "b.txt", "old.txt", "new.txt"}
+        assert k.take_touched() == set()  # taken once
+    finally:
+        await k.close()
+
+
+async def test_kernel_timeout_kills_a_cell_that_ignores_the_interrupt(workspace):
+    k = Kernel(workspace)
+    try:
+        await k.execute("keep = 1")
+        stubborn = (
+            "import time\nend = time.time() + 30\nwhile time.time() < end:\n"
+            "    try:\n        time.sleep(0.05)\n    except KeyboardInterrupt:\n        pass"
+        )
+        out, err = await k.execute(stubborn, timeout=1)
+        assert err and "kernel was restarted" in out
         out, err = await k.execute("'keep' in globals()")
         assert out == "False\n"
     finally:

@@ -2,7 +2,7 @@
 
 Event types:
   user, text_delta, reasoning_delta, tool_call_delta, assistant, tool_start,
-  tool_result, compaction, notice, error, title, done
+  tool_result, compaction, checkpoint, notice, error, title, done
 
 An ``error`` event (a failed model call) carries ``message``, ``code`` (see
 ``ProviderError``), ``http_status`` and ``retryable``.
@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +29,7 @@ from ..llm.types import (
     ToolCallDelta,
 )
 from ..tools.hub import ToolHub
+from .checkpoints import Checkpoints
 from .context import ContextConfig, ContextManager
 from .session import Session
 
@@ -67,6 +68,7 @@ class Agent:
         context: ContextConfig | None = None,
         approve: Approver | None = None,
         effort: str | None = None,
+        checkpoints: Checkpoints | None = None,
     ) -> None:
         self.session = session
         self.gateway = gateway
@@ -77,6 +79,12 @@ class Agent:
         self.config = config or AgentConfig()
         self.context = ContextManager(session, gateway, context)
         self.approve = approve
+        # Snapshots the workspace before and after each turn, so it can be undone.
+        self.checkpoints = checkpoints
+        self._turn_id: str | None = None  # the running turn's user message
+        self._before: asyncio.Task | None = None  # its "before" snapshot, while taken
+        # Returns a session also running a turn in this workspace, if any.
+        self.concurrent: Callable[[], str | None] | None = None
         self._steering: list[Message] = []
         # True while the running turn will still read _steering before it ends.
         self._accepting_steering = False
@@ -142,16 +150,93 @@ class Agent:
         try:
             async with aclosing(self._turn(text, images)) as events:
                 async for event in events:
+                    if event["type"] == "done":
+                        for extra in await self._snapshot_after():
+                            yield extra
                     yield event
         finally:
             self._accepting_steering = False
+            task, self._before = self._before, None
+            if task is not None and not task.done():  # interrupted while snapshotting
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            elif task is not None and not task.cancelled() and task.exception() is None:
+                # Stopped before its first tool ran: keep the start of the turn, so it
+                # (and the turns before it) can still be undone.
+                with suppress(Exception):  # never mask why the turn stopped
+                    self._record_before(*task.result())
+
+    # -- checkpoints -------------------------------------------------------------------
+
+    def _start_before(self) -> None:
+        """Snapshot the workspace while the model writes its first reply; the snapshot
+        is waited for before any tool runs (``_settle_before``)."""
+        cp, turn = self.checkpoints, self._turn_id
+        if cp is None or turn is None or cp.disabled:
+            return
+        def take() -> tuple[str | None, str | None]:
+            commit = cp.snapshot(self.session.id, f"before {turn}")
+            try:  # only informational: it must never cost the turn its checkpoint
+                shared = self.concurrent() if self.concurrent else None
+            except Exception:  # noqa: BLE001
+                shared = None
+            return commit, shared
+
+        self._before = asyncio.ensure_future(asyncio.to_thread(take))
+
+    async def _settle_before(self) -> list[Event]:
+        task, self._before = self._before, None
+        if task is None:
+            return []
+        try:
+            commit, shared = await task
+        except Exception as exc:  # noqa: BLE001 - a checkpoint bug must not end the turn
+            commit = shared = None
+            if self.checkpoints is not None:
+                self.checkpoints.error = f"{type(exc).__name__}: {exc}"
+        self._record_before(commit, shared)
+        return self._checkpoint_notice()
+
+    def _record_before(self, commit: str | None, shared: str | None) -> None:
+        if commit:
+            entry = {"type": "checkpoint", "turn": self._turn_id, "phase": "before",
+                     "commit": commit}
+            if shared:
+                entry["shared"] = shared
+            self.session.add_checkpoint(entry)
+
+    async def _snapshot_after(self) -> list[Event]:
+        """The turn's "after" snapshot, and a ``checkpoint`` event with what it changed."""
+        out = await self._settle_before()
+        cp, turn = self.checkpoints, self._turn_id
+        before = next((e["commit"] for e in reversed(self.session.checkpoints)
+                       if e.get("turn") == turn and e.get("phase") == "before"), None)
+        if cp is None or turn is None or before is None:
+            return out
+        commit = await asyncio.to_thread(cp.snapshot, self.session.id, f"after {turn}")
+        if commit is None:
+            return out + self._checkpoint_notice()
+        self.session.add_checkpoint(
+            {"type": "checkpoint", "turn": turn, "phase": "after", "commit": commit}
+        )
+        try:
+            files = sorted(await asyncio.to_thread(cp.changed, before, commit))
+        except Exception:  # noqa: BLE001 - only informational
+            files = []
+        out.append({"type": "checkpoint", "turn": turn, "commit": commit, "files": files})
+        return out
+
+    def _checkpoint_notice(self) -> list[Event]:
+        text = self.checkpoints.notice() if self.checkpoints else None
+        return [{"type": "notice", "text": text}] if text else []
 
     async def _turn(self, text: str, images: list[Image]) -> AsyncIterator[Event]:
         # Steering an interrupted turn accepted but never delivered comes first: it was
         # written before this message.
         for event in self._flush_steering():
             yield event
-        self.session.append(Message(role="user", content=text, images=images))
+        index = self.session.append(Message(role="user", content=text, images=images), turn=True)
+        self._turn_id = self.session.ids[index]
+        self._start_before()
         self._accepting_steering = True
         # qualified ("bedrock:..."), so a resumed session keeps its backend even if the
         # default backend changes
@@ -179,15 +264,15 @@ class Agent:
             view = self.context.view()
             completion: Completion | None = None
             partial: list[str] = []
-            stream = self.gateway.stream(
-                model=self.model,
-                system=system,
-                messages=view,
-                tools=self.hub.tool_specs(),
-                max_tokens=self.config.max_output_tokens,
-                effort=self.effort,
-            )
             try:
+                stream = self.gateway.stream(
+                    model=self.model,
+                    system=system,
+                    messages=view,
+                    tools=self.hub.tool_specs(),
+                    max_tokens=self.config.max_output_tokens,
+                    effort=self.effort,
+                )
                 async with _closing(stream):  # closes the HTTP stream however we leave
                     async for event in stream:
                         if isinstance(event, TextDelta):
@@ -200,18 +285,14 @@ class Agent:
                         elif isinstance(event, Completion):
                             completion = event
             except (asyncio.CancelledError, GeneratorExit):
-                if partial:
-                    self.session.append(
-                        Message(
-                            role="assistant",
-                            content="".join(partial),
-                            stop_reason="interrupted",
-                            model=self.model,
-                        )
-                    )
+                self._keep_partial(partial, "interrupted")
                 raise
-            except ProviderError as exc:
-                if exc.is_context_overflow and not overflow_retry:
+            except Exception as exc:
+                # The user saw the text streamed so far: the transcript keeps it too.
+                self._keep_partial(partial, "error")
+                if not isinstance(exc, ProviderError):
+                    raise  # a bug (in an adapter, say): interfaces report it as internal
+                if exc.is_context_overflow and not overflow_retry and not partial:
                     overflow_retry = True
                     yield {"type": "notice", "text": "Context overflow — compacting and retrying."}
                     try:
@@ -240,8 +321,9 @@ class Agent:
                 yield {"type": "done", "stop_reason": "error"}
                 return
 
+            overflow_retry = False  # a later overflow in a long turn gets its own retry
             message = completion.message
-            self.session.append(message)
+            at = self.session.append(message)
             answered: set[str] = set()
             # Everything after the append runs under the guard below, so the recorded
             # tool calls always get their results.
@@ -255,6 +337,8 @@ class Agent:
                     "context_window": window,
                 }
                 for call in message.tool_calls:
+                    for event in await self._settle_before():  # files as they were
+                        yield event
                     yield {
                         "type": "tool_start",
                         "id": call.id,
@@ -272,6 +356,9 @@ class Agent:
                     "[interrupted by the user]" if isinstance(exc, interrupted)
                     else f"[not run: internal error ({type(exc).__name__})]"
                 )
+                # A result recorded just before the failure counts too: exactly one each.
+                answered |= {m.tool_call_id for m in self.session.messages[at + 1:]
+                             if m.role == "tool"}
                 for pending in message.tool_calls:
                     if pending.id not in answered:
                         self.session.append(
@@ -302,11 +389,21 @@ class Agent:
         # Steering accepted during the last step is recorded before the step-limit report.
         for event in self._end_steering():
             yield event
-        yield {"type": "notice", "text": f"Stopped after {self.config.max_steps} steps."}
+        # step_limit: the model call that follows is the wrap-up report, not a step.
+        yield {"type": "notice", "text": f"Stopped after {self.config.max_steps} steps.",
+               "step_limit": True}
         async with aclosing(self._wrap_up()) as events:
             async for event in events:
                 yield event
         yield {"type": "done", "stop_reason": "max_steps"}
+
+    def _keep_partial(self, partial: list[str], stop_reason: str) -> None:
+        """Record the reply text streamed before the model call ended early."""
+        if partial:
+            self.session.append(
+                Message(role="assistant", content="".join(partial), stop_reason=stop_reason,
+                        model=self.model)
+            )
 
     def _end_steering(self) -> list[Event]:
         """The turn takes no more steering: record what was already accepted (the

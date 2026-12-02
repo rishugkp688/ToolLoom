@@ -13,7 +13,11 @@ projects. It is **not** a sandbox.
 
 There are no permission toggles or approval screens by default. That's a deliberate
 design choice: the agent's job is to finish the task, and per-call prompts mostly
-train people to click "allow".
+train people to click "allow". The other half of that choice is **undo**: every turn
+is checkpointed, so `/undo` and `/rewind` can put back the files it changed in the
+workspace. They can't reverse a push, a database write or anything outside the
+workspace (see [Undo and rewind](architecture.md#undo-and-rewind)), so a checkpoint
+is a safety net, not a sandbox.
 
 ## What ToolLoom protects you from
 
@@ -27,7 +31,8 @@ These protections are always on because they cost nothing in daily use:
   the bound address (for `0.0.0.0`/`::`, the machine's name and addresses) and
   `allowed_hosts` from the global config or `TOOLLOOM_ALLOWED_HOSTS`, never from a
   project config. It checks the `Origin` header when present, and requires `application/json` for POST, PUT and
-  PATCH requests.
+  PATCH requests. Request bodies are size-limited before they are read, and session
+  ids are validated before they reach a file path.
 - **Workspace files can't script the UI.** The web UI serves workspace files (image
   previews) with a sandboxing `Content-Security-Policy`, so an `.svg` or `.html` from
   a cloned repository can't run script on the UI's origin and drive the API. The UI

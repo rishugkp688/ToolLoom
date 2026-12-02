@@ -17,6 +17,7 @@ import anyio
 
 CHILD = Path(__file__).with_name("_kernel_child.py")
 MAX_CAPTURE_BYTES = 4_000_000
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # one protocol line (a Code Mode call, a cell's images)
 
 # (server, tool, args) -> (ok, value_or_error)
 ToolCaller = Callable[[str, str, dict[str, Any]], Awaitable[tuple[bool, Any]]]
@@ -48,6 +49,9 @@ class Kernel:
         self._pending_call: Any = None  # id of the Code Mode call the cell is waiting on
         # images the last cell passed to show(), as {"media_type", "data"} dicts
         self.images: list[dict[str, str]] = []
+        # absolute paths cells changed from Python (not subprocesses), collected until a
+        # caller takes them with take_touched()
+        self.touched: set[str] = set()
 
     @property
     def alive(self) -> bool:
@@ -70,18 +74,22 @@ class Kernel:
         else:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
         self.cwd.mkdir(parents=True, exist_ok=True)
-        self._proc = await asyncio.create_subprocess_exec(
-            self.python,
-            "-u",
-            str(CHILD),
-            cwd=str(self.cwd),
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            limit=64 * 1024 * 1024,
-            **kwargs,
-        )
+        self._tmp.mkdir(parents=True, exist_ok=True)  # close() removed it; cells write here
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                self.python,
+                "-u",
+                str(CHILD),
+                cwd=str(self.cwd),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=MAX_MESSAGE_BYTES,
+                **kwargs,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"cannot start the Python kernel ({self.python}): {exc}") from exc
         try:
             ready = await asyncio.wait_for(self._read(), 30)
             if ready.get("op") != "ready":
@@ -119,11 +127,24 @@ class Kernel:
                 output, failed = _read_capture(out_path), bool(done.get("error"))
                 self.images = list(done.get("images") or [])
             except TimeoutError:
-                await self.kill()
+                # Interrupt first, like a user's stop: the kernel keeps its state and
+                # bg() jobs (say, a dev server) keep running. Only a cell that ignores
+                # the interrupt gets the kernel killed (with everything it started).
+                await self._interrupt()
+                if self._proc is not None:
+                    note = (
+                        f"timed out after {timeout:g}s — the cell was interrupted; kernel "
+                        "state and background jobs were kept"
+                    )
+                else:
+                    note = (
+                        f"timed out after {timeout:g}s — the cell ignored the interrupt, so "
+                        "the kernel was restarted: its state was lost and its background "
+                        "jobs were stopped"
+                    )
                 return (
                     _read_capture(out_path)
-                    + f"\n[timed out after {timeout:g}s — the kernel was restarted and its state "
-                    "was lost. Use a longer timeout, or run long jobs in the background.]",
+                    + f"\n[{note}. Use a longer timeout, or run long jobs in the background.]",
                     True,
                 )
             except asyncio.CancelledError:
@@ -141,22 +162,50 @@ class Kernel:
                             pass
                 raise
             except (EOFError, ConnectionError, BrokenPipeError):
-                code_ = self._proc.returncode if self._proc else None
+                code_ = await self._exit_code()
                 await self.kill()
                 return (
                     _read_capture(out_path)
                     + f"\n[kernel process died (exit code {code_}) — restarted, state lost]",
                     True,
                 )
+            except ValueError as exc:  # an over-long or garbled protocol line
+                # The pipe is out of step now: only a fresh kernel can be trusted.
+                await self.kill()
+                return (
+                    _read_capture(out_path)
+                    + f"\n[kernel protocol error ({exc}) — the kernel was restarted, state lost]",
+                    True,
+                )
             finally:
-                out_path.unlink(missing_ok=True)
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:  # Windows: a killed kernel may not have let go of it yet
+                    pass
             return output, failed
+
+    async def _exit_code(self) -> int | None:
+        """The dead kernel's exit code: EOF on its stdout can come just before the exit."""
+        proc = self._proc
+        if proc is None:
+            return None
+        try:
+            return await asyncio.wait_for(proc.wait(), 2)
+        except TimeoutError:
+            return None
+
+    def take_touched(self) -> set[str]:
+        """The files cells changed from Python since the last call (then forgets them)."""
+        touched, self.touched = self.touched, set()
+        return touched
 
     async def _serve_until_done(self) -> dict[str, Any]:
         while True:
             msg = await self._read()
             op = msg.get("op")
             if op == "done":
+                # also when an interrupted cell ends: its files still count
+                self.touched.update(msg.get("touched") or ())
                 return msg
             if op == "call":
                 if self.call_tool is None:
@@ -197,11 +246,13 @@ class Kernel:
                 )
             saved, self.call_tool = self.call_tool, None
             try:
-                await asyncio.wait_for(self._serve_until_done(), 3)
+                done = await asyncio.wait_for(self._serve_until_done(), 3)
+                # what the cell showed before it stopped still reaches the model
+                self.images = list(done.get("images") or [])
                 return
             finally:
                 self.call_tool = saved
-        except (TimeoutError, EOFError, ProcessLookupError, OSError):
+        except (TimeoutError, EOFError, ProcessLookupError, OSError, ValueError):
             pass
         await self.kill()
 

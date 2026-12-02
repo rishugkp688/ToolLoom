@@ -160,6 +160,7 @@ interface; the web server forwards them as Server-Sent Events unchanged.
 | `tool_start` | `id`, `name`, `arguments` | A tool call is about to run |
 | `tool_result` | `id`, `name`, `content`, `images`, `is_error`, `duration_ms` | Its result; `images` are `{"media_type", "data"}` dicts |
 | `compaction` | `summary`, `auto` | Older history was summarised |
+| `checkpoint` | `turn`, `commit`, `files` | The turn ended and its files were snapshotted; `files` are the paths it changed (see [Undo and rewind](#undo-and-rewind)) |
 | `notice` | `text` | Something the user should know, such as pruning |
 | `error` | `message`, `code`, `http_status`, `retryable` | The turn failed. `code` classifies a failed model call: `auth`, `rate_limit`, `not_found`, `context_overflow`, `server`, `connection`, `bad_request` or `provider` |
 | `title` | `title` | The session got an AI title |
@@ -195,13 +196,22 @@ await runtime.aclose()
 Sessions live in `~/.toolloom/sessions/` as append-only JSONL, one entry per line:
 
 ```json
-{"type": "message", "ts": 1795884730.7, "message": {"role": "user", "content": "..."}}
-{"type": "compaction", "ts": 1795884790.1, "summary": "## Goal ...", "first_kept": 42}
-{"type": "prune", "ts": 1795884795.3, "indices": [3, 7, 9]}
+{"type": "message", "id": "a91f…", "parent": "77c2…", "turn": true, "message": {"role": "user", "content": "..."}}
+{"type": "compaction", "id": "c03d…", "parent": "a91f…", "summary": "## Goal ...", "keep": "5e1a…"}
+{"type": "prune", "ids": ["19b0…", "2f4c…"]}
+{"type": "head", "to": "77c2…", "reason": "rewind"}
+{"type": "checkpoint", "turn": "a91f…", "phase": "before", "commit": "bfd3…"}
 ```
 
-Nothing is ever rewritten. Compaction and pruning are recorded as entries that
-change what the model sees, while the full history stays in the file. A sidecar
+Nothing is ever rewritten. A session is a tree: each message or compaction names the
+node it continues (`parent`), and `Session.messages` is the **active branch**, from
+the first message to the head. A rewind appends a `head` entry that moves the head
+back; the messages after it stay in the file on a branch that is no longer active.
+Compaction is a node too, so it only applies on the branch that contains it, and
+`keep` names the first message it kept. Pruning names message ids. When a session
+loads, the active branch's positions are rebuilt (`compaction.first_kept`, `pruned`),
+so the context manager works on a plain list. Files written before sessions were
+trees have no ids; they load as one branch. A sidecar
 `<id>.meta.json` holds the title, workspace, model and timestamps for fast listing.
 
 Several processes can share the store. For example, the web UI can show a session that
@@ -214,6 +224,89 @@ it. Taking the lock retries for about 200 ms before reporting the session busy. 
 other process opens the session read-only: it refuses to run, steer or delete the
 session (`SessionBusy`), and it reloads its copy once the file has grown. The web UI polls such a session
 until the run ends.
+
+## Undo and rewind
+
+ToolLoom has no approval prompts, so it makes the agent's work cheap to take back.
+There are two parts: the session tree above, for the conversation, and **file
+checkpoints** (`core/checkpoints.py`), for the workspace.
+
+**Checkpoints.** Each workspace gets a shadow git repository in
+`~/.toolloom/checkpoints/<hash>.git` whose work tree is the workspace. It never
+touches the project's own `.git` and works in folders that aren't repositories. The
+agent snapshots the **whole workspace** at the start and at the end of every turn,
+because most changes come from `python`, `sh()` and scripts, not only from `write` and
+`edit`. The "before" snapshot is taken while the model writes its first reply, and
+always finishes before the first tool runs. Both snapshots are recorded in the session
+(`checkpoint` entries), and the turn ends with a `checkpoint` event listing the files
+it changed. A snapshot respects `.gitignore`, skips `.git`, virtualenvs,
+`node_modules`, caches and `.toolloom/outputs`, and leaves out symlinks, files over
+10 MB and OneDrive "online-only" files (reading those would download them). With more
+than 20,000 files, or without `git`, checkpoints switch off for that workspace with
+a notice. Turn them off everywhere with `"checkpoints": false`.
+
+**Restoring is per file.** Undoing a turn puts back only the paths the agent changed
+during it (between its "before" and "after" snapshots), not the whole tree, so your
+own edits and other sessions' work on other files survive. Before anything is
+written, ToolLoom snapshots the current state, so a restore can itself be undone, and
+it previews each path (`restore`, `create` or `delete`) plus any **drift**: files
+also edited outside ToolLoom since the agent last changed them, whose edits a restore
+would lose. A turn that was interrupted has no "after" snapshot; the next turn's start
+(or the current state) stands in. Restores are refused while a turn runs in this
+session, or in any session working in the same folder, in this process or another
+one. Planning, putting files back and the snapshots around it happen under one
+workspace lock, so no turn's tools run in between. Passing the preview's `changes`
+back as `expect` (the CLI and web UI do) refuses the restore if the files changed
+since you looked.
+
+A restore never makes things worse than leaving a file alone:
+
+- It never deletes through a link or junction, and never removes a folder that still
+  holds other files (git's own checkout would). It lists what it skipped in `failed`.
+- A file that existed at the target but wasn't snapshotted (ignored at the time, over
+  the size limit, online-only or locked; each snapshot records the ones it skipped)
+  is neither deleted nor overwritten with an older copy. It's left as it is, with a
+  warning. The same goes for a file that can't be snapshotted *now* (it grew past the
+  limit, or another program has it locked): a skipped file is dropped from the
+  snapshot rather than kept at an old copy, so a restore never overwrites it.
+- A file that isn't in the target snapshot counts as one the agent created (or moved
+  there) and is deleted, unless a `.gitignore` changed in between and the file is
+  older than the target: then it was probably just ignored at the time, and is kept.
+- An undo whose files are all already back (you reverted them by hand) still marks
+  the turn undone, so the next undo goes further back. An undo where some paths
+  failed leaves the turn not undone, so the next undo retries the rest.
+- Git runs without the system or global config, hooks or fsmonitor, and with every
+  attribute that changes bytes unset, so a workspace's `.gitattributes` (say
+  `eol=crlf`, or LFS filters) can't alter what comes back.
+- A failed snapshot, such as a lock held too long, skips that one checkpoint and says
+  so. Checkpoints only switch off for good without `git` or over the file limit.
+
+Changes are attributed by time: whatever changed between a turn's start and end
+counts as that turn's, including a `bg()` job's output or another session's work
+in the same folder. A checkpoint records when another session was running a turn
+there, and undoing that turn warns about it.
+
+`AgentSession` methods (the CLI's commands and the web API call these):
+
+- `undo(preview=False)` puts back the files of the latest turn not yet undone. The
+  conversation stays, and a note tells the model which files were put back.
+- `redo(preview=False)` re-applies the latest undo, as long as no turn has run since.
+- `rewind(turn_id, conversation=True, files=True, preview=False)` goes back to just
+  before one of your messages (`turns()` lists them; only messages that started a turn
+  qualify, so a tool call is never separated from its result). It returns that
+  message's text and images so it can be edited and sent again. The CLI and web UI
+  re-attach those images to the next message you send (the web API's `/messages`
+  accepts `{"media_type", "data"}` images as well as workspace paths).
+
+Notes to the model are recorded as user messages marked `"note": true`. Interfaces
+show them as notices, not as your messages.
+
+**What can't be undone.** Anything outside the workspace's tracked files: pushes and
+other network effects, databases, ignored folders (a `.venv` changed by
+`pip install`), files outside the workspace, and the **kernel's memory**. A rewind
+keeps the kernel running, and the note tells the model its variables, imports and
+`bg()` jobs may come from the part of the conversation that was set aside. Restart it
+(`/restart` in the web UI) for a clean slate.
 
 ## Context management
 
@@ -319,8 +412,9 @@ at a per-cell capture file, so `print` and subprocess output are both captured.
   temporary folder, so the host can kill that group too when it kills the kernel
   (markers of finished jobs are dropped). On Windows `taskkill /T` on the kernel
   ends its process tree, so no markers are kept.
-- A cell timeout kills the kernel and everything it started (its state is lost and the
-  result says so). Interrupting a turn sends SIGINT (Ctrl-Break on Windows) to the kernel process only, so
+- A cell timeout interrupts the cell like a stop, so the kernel keeps its state and
+  `bg()` jobs; only a cell that ignores the interrupt gets the kernel killed with
+  everything it started (the result says which happened). Interrupting a turn sends SIGINT (Ctrl-Break on Windows) to the kernel process only, so
   its state and any `bg()` jobs survive, and kills the kernel only if the cell
   doesn't stop within a few seconds. An interrupt during an `mcp.<server>.<tool>()`
   call answers the pending call with an `interrupted` error, so the kernel survives;
@@ -341,7 +435,11 @@ started by Codex, has no buffer here. The UI shows it as running, re-reads it ev
 two seconds until the run ends, and gets a 409 if it tries to send, steer, delete or change
 it (see [Runtime and sessions](#runtime-and-sessions)). The frontend in `static/` is plain ES modules with no
 build step. `/api/models` returns `backend:model` ids, and the UI stores model
-preferences in that form.
+preferences in that form. `GET /api/sessions/{id}/turns` lists the messages a rewind
+can go back to, and `POST …/rewind` (`turn`, `conversation`, `files`), `…/undo` and
+`…/redo` call the [`AgentSession` methods](#undo-and-rewind). Each takes `preview` and
+`expect`, and answers 409 while the session or its workspace is busy and 422 when
+there is nothing to do.
 
 ## Tests
 

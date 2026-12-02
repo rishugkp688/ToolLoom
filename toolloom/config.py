@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +66,7 @@ class Config:
     agent: AgentConfig = field(default_factory=AgentConfig)
     context_windows: dict[str, int] = field(default_factory=dict)
     python: str | None = None  # interpreter for the kernel; default: this one
+    checkpoints: bool = True  # snapshot the workspace each turn, for undo and rewind
     system_prompt_extra: str | None = None
     host: str = "127.0.0.1"
     port: int = 8000
@@ -120,16 +122,56 @@ def select_backend(cfg: Config, backend: str | None = None) -> None:
     if env.get("MODEL_CONTEXT_WINDOW"):
         # Reinsert last so the env override also wins over a provider-qualified alias.
         cfg.context_windows.pop(cfg.model, None)
-        cfg.context_windows[cfg.model] = int(env["MODEL_CONTEXT_WINDOW"])
+        cfg.context_windows[cfg.model] = _int("MODEL_CONTEXT_WINDOW", env["MODEL_CONTEXT_WINDOW"])
 
 
 def _read_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise SystemExit(f"Invalid JSON in {path}: {exc}") from exc
+    except OSError as exc:
+        raise SystemExit(f"Cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit(f"Invalid config in {path}: expected a JSON object {{...}}, "
+                         f"not {type(data).__name__}")
+    return data
+
+
+def _bad(key: str, expected: str, value: Any) -> SystemExit:
+    return SystemExit(f"Invalid config setting {key!r}: expected {expected}, got {value!r}")
+
+
+def _int(key: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise _bad(key, "a whole number", value)
+    # 8000.0 is fine; 8000.7, Infinity and NaN (Python's JSON accepts both) are not
+    if isinstance(value, float) and not value.is_integer():
+        raise _bad(key, "a whole number", value)
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        raise _bad(key, "a whole number", value) from None
+
+
+def _number(key: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise _bad(key, "a number", value)
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise _bad(key, "a number", value) from None
+    if not math.isfinite(number):
+        raise _bad(key, "a finite number", value)
+    return number
+
+
+def _object(key: str, value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _bad(key, "a JSON object {...}", value)
+    return value
 
 
 def _load_dotenv(paths: list[Path]) -> None:
@@ -154,7 +196,8 @@ def load_config(workspace: Path | None = None) -> Config:
     global_config = _read_json(home / "config.json")
     for layer in (global_config, _read_json(workspace / ".toolloom" / "config.json")):
         for key, value in layer.items():
-            if key == "providers" and isinstance(value, dict):
+            if key == "providers":
+                _object("providers", value)
                 # per provider, so {"commandcode": {"efforts": [...]}} adds to the
                 # built-in entry instead of replacing its type and base_url
                 for name, spec in value.items():
@@ -169,22 +212,41 @@ def load_config(workspace: Path | None = None) -> Config:
 
     cfg = Config(home=home)
     cfg.providers = merged["providers"]
-    cfg.mcp_servers = global_config.get("mcpServers", global_config.get("mcp_servers", {}))
-    for key in ("model", "default_provider", "python", "system_prompt_extra", "host", "port"):
-        if key in merged:
+    cfg.mcp_servers = _object(
+        "mcpServers", global_config.get("mcpServers", global_config.get("mcp_servers", {}))
+    )
+    for name, server in cfg.mcp_servers.items():
+        _object(f"mcpServers.{name}", server)
+    for key in ("model", "default_provider", "python", "system_prompt_extra", "host"):
+        if merged.get(key) is not None:
+            if not isinstance(merged[key], str):
+                raise _bad(key, "a string", merged[key])
             setattr(cfg, key, merged[key])
+    if "port" in merged:
+        cfg.port = _int("port", merged["port"])
     try:
         cfg.effort = check_effort(os.environ.get("TOOLLOOM_EFFORT") or merged.get("effort"))
     except ValueError as exc:
         raise SystemExit(f"Invalid effort setting: {exc}") from exc
-    cfg.context_windows = merged.get("context_windows", {})
-    for key, value in merged.get("context", {}).items():
-        if hasattr(cfg.context, key):
-            setattr(cfg.context, key, value)
+    cfg.context_windows = {
+        str(ref): _int(f"context_windows.{ref}", window)
+        for ref, window in _object("context_windows", merged.get("context_windows", {})).items()
+    }
+    for key, value in _object("context", merged.get("context", {})).items():
+        default = getattr(cfg.context, key, None)
+        if isinstance(default, int):
+            setattr(cfg.context, key, _int(f"context.{key}", value))
+        elif isinstance(default, float):
+            setattr(cfg.context, key, _number(f"context.{key}", value))
+    if "checkpoints" in merged:
+        # a real bool only: bool("false") is True and would silently keep snapshots on
+        if not isinstance(merged["checkpoints"], bool):
+            raise _bad("checkpoints", "true or false", merged["checkpoints"])
+        cfg.checkpoints = merged["checkpoints"]
     if "max_steps" in merged:
-        cfg.agent.max_steps = int(merged["max_steps"])
-    if "max_output_tokens" in merged:
-        cfg.agent.max_output_tokens = int(merged["max_output_tokens"])
+        cfg.agent.max_steps = _int("max_steps", merged["max_steps"])
+    if merged.get("max_output_tokens") is not None:  # null: the provider's default
+        cfg.agent.max_output_tokens = _int("max_output_tokens", merged["max_output_tokens"])
 
     # environment overrides (also keeps the old .env working)
     env = os.environ
@@ -203,11 +265,13 @@ def load_config(workspace: Path | None = None) -> Config:
     cfg.file_model = str(merged["model"]) if merged.get("model") else None
     select_backend(cfg, env.get("TOOLLOOM_PROVIDER"))
     cfg.host = env.get("TOOLLOOM_HOST", cfg.host)
-    cfg.port = int(env.get("TOOLLOOM_PORT", cfg.port))
+    cfg.port = _int("port (or TOOLLOOM_PORT)", env.get("TOOLLOOM_PORT", cfg.port))
     # Not from a project config: a cloned repo must not widen the Host check.
     hosts = global_config.get("allowed_hosts") or []
     if isinstance(hosts, str):
         hosts = [hosts]
+    if not isinstance(hosts, list):
+        raise _bad("allowed_hosts", "a list of host names", hosts)
     hosts = [str(h) for h in hosts]
     hosts += [h.strip() for h in env.get("TOOLLOOM_ALLOWED_HOSTS", "").split(",") if h.strip()]
     cfg.allowed_hosts = hosts

@@ -8,7 +8,8 @@ host -> kernel  {"op": "exec", "code": str, "out": path,
                  "tools": {py_server: {py_tool: [server, tool, {py_arg: arg}, [py_arg]]}}}
 kernel -> host  {"op": "call", "id": n, "server": str, "tool": str, "args": {...}}
 host -> kernel  {"op": "result", "id": n, "ok": bool, "value": any, "error": str}
-kernel -> host  {"op": "done", "error": bool, "images": [{"media_type", "data"}]}
+kernel -> host  {"op": "done", "error": bool, "images": [{"media_type", "data"}],
+                 "touched": [absolute paths the cell's Python wrote, deleted or renamed]}
 
 This file must stay standalone (stdlib only, no toolloom imports): the kernel may run
 under a different interpreter than ToolLoom itself, such as a project's virtualenv.
@@ -17,6 +18,8 @@ under a different interpreter than ToolLoom itself, such as a project's virtuale
 import ast
 import asyncio
 import base64
+import builtins
+import hashlib
 import importlib.util
 import inspect
 import io
@@ -58,6 +61,43 @@ _tool_index: dict = {}
 _loop = asyncio.new_event_loop()
 _ctrl_handler = None  # Windows: the console handler that turns Ctrl-Break into SIGINT
 _executing = False  # a cell is running: only then does an interrupt raise KeyboardInterrupt
+_touched: set = set()  # paths the running cell's Python changed (see _audit)
+_WS_PREFIX = os.path.normcase(os.path.join(_WORKSPACE, ""))
+_MAX_TOUCHED = 20_000
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+# event -> the indexes of its args that name a changed path. On Windows shutil.copy2,
+# copytree and move copy with _winapi.CopyFile2, which raises no "open" event.
+# (os.mkdir is left out: an empty folder is not a file anyone claims.)
+_PATH_EVENTS = {"os.remove": (0,), "os.rmdir": (0,), "os.rename": (0, 1),
+                "shutil.rmtree": (0,), "os.truncate": (0,),
+                "shutil.copyfile": (1,), "_winapi.CopyFile2": (1,)}
+
+
+def _audit(event, args):
+    """Record the files a cell changes from Python itself (open for writing, remove,
+    rename...), so the host can tell them apart from what other processes changed in
+    the same folder. Subprocesses (sh(), bg()) are not seen here."""
+    if not _executing or (event != "open" and event not in _PATH_EVENTS):
+        return
+    try:
+        if event == "open":
+            path, mode, flags = args
+            if mode is not None:
+                if not any(c in mode for c in "wax+"):
+                    return
+            elif not (flags or 0) & _WRITE_FLAGS:
+                return
+            paths = [path]
+        else:
+            paths = [args[i] for i in _PATH_EVENTS[event]]
+        for path in paths:
+            if isinstance(path, (str, bytes, os.PathLike)) and len(_touched) < _MAX_TOUCHED:
+                full = os.path.abspath(os.fsdecode(path))
+                # only the workspace matters to the host (not os.devnull, temp files...)
+                if os.path.normcase(full).startswith(_WS_PREFIX):
+                    _touched.add(full)
+    except Exception:  # noqa: BLE001 - never break user code over bookkeeping
+        pass
 
 
 def _send(obj):
@@ -82,10 +122,19 @@ class ToolError(Exception):
 _call_id = 0
 
 
+_MAX_CALL_BYTES = 60_000_000  # the host reads protocol lines of up to 64 MiB
+
+
 def _call_tool(server, tool, args):
     global _call_id
     _call_id += 1
-    _send({"op": "call", "id": _call_id, "server": server, "tool": tool, "args": args})
+    line = json.dumps({"op": "call", "id": _call_id, "server": server, "tool": tool,
+                       "args": args}, default=str)
+    if len(line) > _MAX_CALL_BYTES:
+        raise ToolError(f"the arguments of {server}.{tool} are {len(line) / 1e6:.0f} MB; the "
+                        "limit is 60 MB. Pass a file path or a smaller chunk instead.")
+    _PROTO_OUT.write(line + "\n")
+    _PROTO_OUT.flush()
     while True:
         msg = _recv()
         # Skip a stale answer: the host answers an interrupted call itself, and the
@@ -185,8 +234,6 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
         cmd,
         shell=True,
         cwd=cwd,
-        text=True,
-        errors="replace",
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -204,14 +251,14 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
                 out, _ = proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:  # something escaped the group and holds the pipe
                 proc.stdout.close()
-                out = ""
+                out = b""
     except BaseException:  # KeyboardInterrupt (turn stopped) or anything else
         _kill_group(proc)
         proc.wait()
         raise
     finally:
         _untrack_group(marker)
-    out = out or ""
+    out = _decode(out)
     if timed_out:
         out += ("" if not out or out.endswith("\n") else "\n") + (
             f"[timed out after {timeout:g}s; the command and everything it started were killed]\n"
@@ -219,6 +266,19 @@ def sh(cmd, timeout=None, quiet=False, cwd=None):
     if not quiet and out:
         print(out, end="" if out.endswith("\n") else "\n")
     return ShellResult(proc.returncode, out)
+
+
+def _decode(raw):
+    """A command's output as text, with "\\n" line endings. Most tools write UTF-8 (the
+    kernel's Python children do: PYTHONIOENCODING); on Windows, cmd.exe and older
+    console programs write the OEM code page instead."""
+    if not raw:
+        return ""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8" if _POSIX else "oem", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")  # as text=True did
 
 
 def _communicate(proc, timeout):
@@ -358,14 +418,29 @@ class BgProcess:
         return f"<bg {self.name!r} pid={self.pid} {state} log={self.log}>"
 
 
+_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)),
+                 *(f"lpt{i}" for i in range(10))}
+
+
+def _log_name(name):
+    """A bg() job's log file name. The name is free text: the file must stay inside the
+    folder, and two names must not share a log (a second job would truncate the first
+    one's). A plain lowercase name keeps its own file name; any other gets a short hash
+    of the name (Windows file names ignore case, and some are devices, such as nul)."""
+    safe = re.sub(r"[^\w.-]+", "_", name).strip(".")
+    if safe != name or name.lower() != name or safe.split(".")[0] in _DEVICE_NAMES:
+        safe = f"{safe}-{hashlib.sha1(name.encode('utf-8', 'surrogatepass')).hexdigest()[:8]}"
+    return safe + ".log"
+
+
 def bg(cmd, name=None, cwd=None):
     """Start a shell command in the background and return a BgProcess (.tail(), .stop())."""
-    name = name or f"job{len(_jobs) + 1}"
+    name = str(name or f"job{len(_jobs) + 1}")
     if name in _jobs and _jobs[name].alive:
         raise ValueError(f"background job {name!r} is already running")
     folder = os.path.join(_WORKSPACE, ".toolloom", "bg")
     os.makedirs(folder, exist_ok=True)
-    log = os.path.join(folder, f"{name}.log")
+    log = os.path.join(folder, _log_name(name))
     out = open(log, "w", encoding="utf-8")  # noqa: SIM115 - closed once the child has it
     # Its own process group, so stop() reaches what the shell started (a compound
     # command keeps the shell as parent) and an interrupt of the cell doesn't.
@@ -397,29 +472,42 @@ def save_skill(name, description, instructions, files=None, scope="global"):
         raise ValueError("skill name must be lowercase letters, digits and dashes")
     if not str(description).strip():
         raise ValueError("description is required")
+    if scope not in ("global", "project"):
+        raise ValueError(f"scope must be 'global' or 'project', not {scope!r}")
     if scope == "project":
         root = os.path.join(_WORKSPACE, ".toolloom", "skills")
     else:
         root = os.path.join(os.environ.get("TOOLLOOM_HOME") or os.path.expanduser("~/.toolloom"),
                             "skills")
     folder = os.path.realpath(os.path.join(root, name))
+    targets = []  # checked before anything is written: a bad path leaves no half skill
+    for rel, content in (files or {}).items():
+        target = os.path.realpath(os.path.join(folder, str(rel)))
+        if not target.startswith(folder + os.sep):
+            raise ValueError(f"file escapes the skill folder: {rel!r}")
+        if not isinstance(content, (str, bytes, bytearray)):
+            raise TypeError(f"files[{rel!r}] must be str or bytes, not {type(content).__name__}")
+        targets.append((target, content))
     os.makedirs(folder, exist_ok=True)
     desc = " ".join(str(description).split())
+    body = str(instructions or "").strip()
     with open(os.path.join(folder, "SKILL.md"), "w", encoding="utf-8") as fh:
-        fh.write(f"---\nname: {name}\ndescription: {desc}\n---\n\n{instructions.strip()}\n")
-    for rel, content in (files or {}).items():
-        target = os.path.realpath(os.path.join(folder, rel))
-        if not target.startswith(folder + os.sep):
-            raise ValueError(f"file escapes the skill folder: {rel}")
+        fh.write(f"---\nname: {name}\ndescription: {desc}\n---\n\n{body}\n")
+    for target, content in targets:
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        if isinstance(content, str):
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        else:
+            with open(target, "wb") as fh:
+                fh.write(content)
     print(f"Saved skill {name!r} at {folder}")
     return Skill(name, desc, folder)
 
 
 def _frontmatter(text):
     """name/description from a SKILL.md header (the same rules as core/prompt.py)."""
+    text = text.removeprefix("\ufeff")  # Windows editors save UTF-8 with a BOM
     match = re.match(r"^---\s*\n(.*?)\n---\s*\n?", text, re.S)
     if not match:
         return {}, text
@@ -479,18 +567,22 @@ class Skill:
         runner = {".py": [sys.executable], ".sh": ["bash"], ".js": ["node"]}
         argv = runner.get(os.path.splitext(target)[1], []) + [target, *map(str, args)]
         proc = subprocess.Popen(
-            argv, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            argv, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             cwd=_WORKSPACE,
             env={**os.environ, "SKILL_DIR": self.path},
+            **_GROUP,  # like sh(): a timeout or interrupt ends what the script started too
         )
+        marker = _track_group(proc, "sh")
         try:
             out, _ = _communicate(proc, timeout)
         except BaseException:  # a timeout (raised, as subprocess.run does) or an interrupt
-            proc.kill()
+            _kill_group(proc)
             proc.wait()
             raise
-        out = out or ""
+        finally:
+            _untrack_group(marker)
+        out = _decode(out)
         if not quiet and out:
             print(out, end="" if out.endswith("\n") else "\n")
         return ShellResult(proc.returncode, out)
@@ -520,10 +612,11 @@ def skills():
             continue
         for entry in entries:
             skill_md = os.path.join(root, entry, "SKILL.md")
-            if not os.path.isfile(skill_md):
+            try:
+                with open(skill_md, encoding="utf-8", errors="replace") as fh:
+                    meta = _frontmatter(fh.read())[0]
+            except OSError:  # missing, a folder named SKILL.md, unreadable
                 continue
-            with open(skill_md, encoding="utf-8", errors="replace") as fh:
-                meta = _frontmatter(fh.read())[0]
             name = meta.get("name") or entry
             if name not in found:
                 found[name] = Skill(name, meta.get("description", ""), os.path.dirname(skill_md))
@@ -559,16 +652,30 @@ def _sniff(raw):
     return None
 
 
-def _add_image(media_type, raw=None, data=None):
-    if media_type not in _IMAGE_TYPES.values():
-        raise ValueError("show() takes PNG, JPEG, GIF or WebP images")
-    size = len(raw) if raw is not None else len(data) * 3 // 4
+def _add_image(label, raw=None, data=None):
+    if raw is None:
+        try:
+            if isinstance(data, str):
+                data = data.encode("ascii")  # non-ASCII: a ValueError, reported below
+            if not isinstance(data, (bytes, bytearray)):
+                raise TypeError(f"expected str or bytes, not {type(data).__name__}")
+            # line-wrapped base64 (base64.encodebytes, MIME) is still valid base64
+            raw = base64.b64decode(b"".join(data.split()), validate=True)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"show(): the image data is not valid base64 ({exc})") from None
+    # Trust the content, not the label (a file extension, a media_type field): a
+    # provider rejects an image whose bytes don't match its type, and that breaks the
+    # whole conversation, not just this cell.
+    media_type = _sniff(raw)
+    if media_type is None:
+        raise ValueError(f"show() takes PNG, JPEG, GIF or WebP images; {label} is not one")
+    size = len(raw)
     if size > _MAX_IMAGE_BYTES:
         raise ValueError(f"image is {size / 1e6:.1f} MB; the limit is 3.75 MB. Downscale it "
                          "first, e.g. PIL.Image.open(p).thumbnail((1600, 1600)).")
     if len(_shown) >= _MAX_IMAGES_PER_CELL:
         raise ValueError(f"show() takes at most {_MAX_IMAGES_PER_CELL} images per cell")
-    data = data or base64.b64encode(raw).decode("ascii")
+    data = base64.b64encode(raw).decode("ascii")
     _shown.append({"media_type": media_type, "data": data})
     print(f"[image {len(_shown)} shown to the model: {media_type}, {size // 1024} KB]")
 
@@ -585,24 +692,24 @@ def show(*items):
         elif isinstance(obj, dict) and "images" in obj:
             show(*obj["images"])
         elif isinstance(obj, dict) and "media_type" in obj and "data" in obj:
-            _add_image(obj["media_type"], data=obj["data"])
+            _add_image(f"the {obj['media_type']} data", data=obj["data"])
         elif isinstance(obj, (str, os.PathLike)):
             ext = os.path.splitext(str(obj))[1].lower()
             if ext not in _IMAGE_TYPES:
                 raise ValueError(f"{obj} is not a PNG, JPEG, GIF or WebP file")
             with open(obj, "rb") as fh:
-                _add_image(_IMAGE_TYPES[ext], raw=fh.read())
+                _add_image(str(obj), raw=fh.read())
         elif isinstance(obj, (bytes, bytearray)):
-            _add_image(_sniff(bytes(obj)), raw=bytes(obj))
+            _add_image("the data", raw=bytes(obj))
         elif hasattr(obj, "savefig"):
             buf = io.BytesIO()
             obj.savefig(buf, format="png", bbox_inches="tight")
-            _add_image("image/png", raw=buf.getvalue())
+            _add_image("the figure", raw=buf.getvalue())
         elif hasattr(obj, "save") and hasattr(obj, "mode"):
             buf = io.BytesIO()
             (obj if obj.mode in ("RGB", "RGBA", "L", "P") else obj.convert("RGBA")).save(
                 buf, format="PNG")
-            _add_image("image/png", raw=buf.getvalue())
+            _add_image("the image", raw=buf.getvalue())
         else:
             raise TypeError(f"show() can't display a {type(obj).__name__}")
 
@@ -632,27 +739,55 @@ def _run_cell(code):
     _cell_counter += 1
     filename = f"<cell {_cell_counter}>"
     linecache.cache[filename] = (len(code), None, code.splitlines(True), filename)
-    tree = ast.parse(code, filename, "exec")
+    # A cell that rebinds __builtins__ would otherwise break every later cell.
+    _namespace["__builtins__"] = builtins
+    tree = compile(code, filename, "exec", ast.PyCF_ONLY_AST)  # no ast.py frame on errors
     last = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         last = ast.Expression(tree.body.pop().value)
     flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
     result = eval(compile(tree, filename, "exec", flags=flags), _namespace)
     if inspect.iscoroutine(result):
-        _loop.run_until_complete(result)
+        _run_coroutine(result)
     if last is not None:
         value = eval(compile(last, filename, "eval", flags=flags), _namespace)
         if inspect.iscoroutine(value):
-            value = _loop.run_until_complete(value)
+            value = _run_coroutine(value)
         if value is not None:
             print(repr(value))
 
 
+def _run_coroutine(coro):
+    """Run a top-level await. On an interrupt, cancel it, so it doesn't resume in a
+    later cell's await."""
+    task = _loop.create_task(coro)
+    try:
+        return _loop.run_until_complete(task)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                _loop.run_until_complete(asyncio.wait([task], timeout=1))
+            except BaseException:  # noqa: BLE001 - the first error is the one to report
+                pass
+        raise
+
+
 def _format_error(exc):
-    tb = exc.__traceback__
-    while tb is not None and os.path.abspath(tb.tb_frame.f_code.co_filename) == _KERNEL_FILE:
-        tb = tb.tb_next
-    return "".join(traceback.format_exception(type(exc), exc, tb))
+    """The traceback without the kernel's own frames (the cell runner, the helpers'
+    internals, the interrupt handler): the model needs its code's frames and the error."""
+    report = traceback.TracebackException.from_exception(exc)
+    pending, seen = [report], set()
+    while pending:
+        te = pending.pop()
+        if id(te) in seen:
+            continue
+        seen.add(id(te))
+        te.stack = traceback.StackSummary.from_list(
+            [f for f in te.stack if os.path.abspath(f.filename) != _KERNEL_FILE])
+        pending += [c for c in (te.__cause__, te.__context__) if c is not None]
+        pending += getattr(te, "exceptions", None) or []
+    return "".join(report.format())
 
 
 def _execute(msg):
@@ -660,8 +795,8 @@ def _execute(msg):
     _untrack_finished_jobs()
     _tool_index = msg.get("tools") or {}
     _shown.clear()
-    sys.stdout.flush()
-    sys.stderr.flush()
+    _touched.clear()
+    _restore_streams()
     # O_BINARY: on Windows a text-mode descriptor turns each "\n" into "\r\n" on write
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
     fd = os.open(msg["out"], flags, 0o600)
@@ -676,17 +811,38 @@ def _execute(msg):
         finally:
             _executing = False  # a late interrupt from here on is ignored
     except SystemExit as exc:
+        _restore_streams()
         print(f"SystemExit: {exc.code}")
     except BaseException as exc:  # noqa: BLE001 - report everything to the model
         failed = True
-        sys.stdout.flush()
+        _restore_streams()
         sys.stderr.write(_format_error(exc))
     finally:
-        sys.stdout.flush()
-        sys.stderr.flush()
+        _restore_streams()
         os.dup2(_null, 1)
         os.dup2(_null, 2)
     return failed
+
+
+_STREAMS = [sys.stdout, sys.stderr]
+
+
+def _restore_streams():
+    """Flush the cell's output. A cell may have set sys.stdout/stderr to None or closed
+    them: put working streams back, or the kernel itself would crash on them."""
+    for fd, name in ((1, "stdout"), (2, "stderr")):
+        stream = getattr(sys, name)
+        try:
+            stream.flush()
+            if not stream.closed:
+                continue
+        except Exception:  # noqa: BLE001 - None, closed, or a broken replacement
+            pass
+        if _STREAMS[fd - 1].closed:
+            _STREAMS[fd - 1] = io.TextIOWrapper(
+                io.FileIO(fd, "w", closefd=False), encoding="utf-8", errors="replace",
+                newline="\n", write_through=True)
+        setattr(sys, name, _STREAMS[fd - 1])
 
 
 def _windows_interrupts():
@@ -701,6 +857,10 @@ def _windows_interrupts():
         def on_ctrl(event):
             if event == 1:  # CTRL_BREAK_EVENT
                 signal.raise_signal(signal.SIGINT)
+                try:  # wake a top-level await, so the handler runs (Windows only)
+                    _loop.call_soon_threadsafe(lambda: None)
+                except RuntimeError:  # the loop is closed
+                    pass
                 return True
             return False
 
@@ -729,12 +889,14 @@ def main():
             sys.path.insert(0, path)
     sys.path.insert(0, os.getcwd())
     _namespace["ROOT"] = _WORKSPACE
+    sys.addaudithook(_audit)
     _send({"op": "ready", "pid": os.getpid()})
     while True:
         msg = _recv()
         if msg.get("op") == "exec":
             failed = _execute(msg)
-            _send({"op": "done", "error": failed, "images": list(_shown)})
+            _send({"op": "done", "error": failed, "images": list(_shown),
+                   "touched": sorted(_touched)})
 
 
 if __name__ == "__main__":
