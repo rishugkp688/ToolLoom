@@ -296,3 +296,42 @@ async def test_kernel_skill_helpers(make_runtime, workspace):
     out, _ = await k.execute("sorted(s.name for s in skills())")
     assert "['fresh', 'greet']" in out
     await rt.aclose()
+
+
+def test_image_from_file_is_typed_by_content_not_extension(tmp_path):
+    # A fake .png must be refused up front: sent as image/png, the provider rejects it,
+    # and the transcript would replay it on every later turn of the session.
+    (tmp_path / "fake.png").write_text("not an image")
+    with pytest.raises(ValueError, match="fake.png is named like an image but is not"):
+        Image.from_file(tmp_path / "fake.png")
+    (tmp_path / "real.jpg").write_bytes(PNG)  # misnamed: sent as what it is
+    assert Image.from_file(tmp_path / "real.jpg").media_type == "image/png"
+    (tmp_path / "shot").write_bytes(PNG)  # no extension
+    assert Image.from_file(tmp_path / "shot").media_type == "image/png"
+
+
+def test_mcp_image_results_are_typed_by_content():
+    from mcp import types as mt
+
+    from toolloom.tools.hub import _convert
+
+    def result(data, mime):
+        return mt.CallToolResult(content=[mt.ImageContent(type="image", data=data, mimeType=mime)])
+
+    out = _convert(result(PNG_B64, "image/jpeg"))  # wrong type from the server
+    assert [i.media_type for i in out.images] == ["image/png"]
+    out = _convert(result(base64.b64encode(b"nope").decode(), "image/png"))
+    assert out.images == [] and "omitted" in out.text
+    out = _convert(result("!!not base64!!", "image/png"))
+    assert out.images == [] and "omitted" in out.text
+
+
+def test_web_send_refuses_a_fake_image_and_keeps_the_session_clean(make_runtime, workspace):
+    (workspace / "fake.png").write_text("not an image")
+    rt = make_runtime([])
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
+        sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
+        res = client.post(f"/api/sessions/{sid}/messages",
+                          json={"text": "look", "images": ["fake.png"]})
+        assert res.status_code == 422 and "not a PNG" in res.json()["detail"]
+    assert rt.fake.requests == []

@@ -162,6 +162,19 @@ class Gateway:
                 )
         return out
 
+    async def unlisted(self, ref: str | None) -> str | None:
+        """A warning when `ref`'s backend lists its models and `ref` isn't among them
+        (a typo, or a model the backend doesn't serve). None when it is listed or the
+        backend lists nothing: some serve ids they don't list, so this never rejects."""
+        backend = self.backend(ref)
+        model_id = self.resolve(ref)[1]
+        await self.list_models()
+        listed = self._catalogue.get(backend, [])
+        if not listed or any(m.id == model_id for m in listed):
+            return None
+        return (f"{backend} doesn't list the model {model_id!r}; "
+                "the next message may fail. Pick one from the model list.")
+
     async def context_window(self, ref: str | None) -> int:
         key = self._key(ref)
         if key in self._windows:

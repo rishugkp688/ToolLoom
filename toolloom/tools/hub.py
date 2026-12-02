@@ -14,6 +14,8 @@ Each server is exposed in one of two modes:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import keyword
 import logging
@@ -26,7 +28,7 @@ from typing import Any
 
 from mcp import ClientSession, types
 
-from ..llm.types import IMAGE_TYPES, MAX_IMAGE_BYTES, Image, ToolSpec
+from ..llm.types import MAX_IMAGE_BYTES, Image, ToolSpec, sniff_image
 
 log = logging.getLogger("toolloom.tools")
 
@@ -59,6 +61,10 @@ class ServerSpec:
         if "type" in raw and "transport" not in raw:
             known["transport"] = raw["type"]
         return cls(name=name, **known)
+
+    def check(self) -> None:
+        """Raise ValueError for a setting the server could not start with."""
+        _check(self)
 
 
 @dataclass
@@ -252,13 +258,19 @@ def _convert(result: types.CallToolResult) -> ToolOutput:
         if isinstance(item, types.TextContent):
             parts.append(item.text)
         elif isinstance(item, types.ImageContent):
-            image = Image(item.mimeType, item.data)
-            if image.media_type not in IMAGE_TYPES.values():
-                parts.append(f"[{image.media_type} image omitted: unsupported type]")
-            elif image.size > MAX_IMAGE_BYTES:
-                parts.append(f"[image omitted: {image.size / 1e6:.1f} MB is over the limit]")
+            # Typed by its bytes, not the server's mimeType: an image whose data doesn't
+            # match its type is rejected by the provider on every later turn.
+            try:
+                raw = base64.b64decode(item.data, validate=True)
+            except (binascii.Error, ValueError):
+                raw = b""
+            media_type = sniff_image(raw)
+            if media_type is None:
+                parts.append(f"[{item.mimeType} image omitted: not a PNG, JPEG, GIF or WebP]")
+            elif len(raw) > MAX_IMAGE_BYTES:
+                parts.append(f"[image omitted: {len(raw) / 1e6:.1f} MB is over the limit]")
             else:
-                images.append(image)
+                images.append(Image(media_type, item.data))
         elif isinstance(item, types.EmbeddedResource):
             res = item.resource
             parts.append(getattr(res, "text", None) or f"[resource {res.uri}]")

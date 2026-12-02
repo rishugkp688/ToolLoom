@@ -607,7 +607,7 @@ def create_app(
             raise HTTPException(422, "timeout must be a number of seconds")
         try:
             return await runtime.set_server(name, config)
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             raise HTTPException(422, f"invalid server config: {exc}") from exc
 
     @app.delete("/api/mcp/{name}")
@@ -716,8 +716,9 @@ def create_app(
             raise HTTPException(422, "model is required")
         live = await web.writable(sid)
         live.set_model(model)
-        await runtime.gateway.context_window(model)  # loads the model list for effort_info
-        return {"model": model, "backend": runtime.gateway.backend(model), **live.effort_info()}
+        warning = await runtime.gateway.unlisted(model)  # also loads the list for effort_info
+        return {"model": model, "backend": runtime.gateway.backend(model),
+                "warning": warning, **live.effort_info()}
 
     @app.post("/api/sessions/{sid}/effort")
     async def set_effort(sid: str, request: Request):

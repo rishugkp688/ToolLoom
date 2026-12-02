@@ -778,7 +778,8 @@ class Runtime:
         """Add or replace an MCP server, persist it, and hot-attach it to live sessions."""
         if name == "workspace":
             raise ValueError("'workspace' is the built-in server")
-        ServerSpec.from_config(name, raw)  # validate field names early
+        # Validated before it's saved: a bad value must not persist into config.json.
+        ServerSpec.from_config(name, raw).check()
         await self._drop(name)
         self.config.mcp_servers[name] = raw
         self._save_servers()

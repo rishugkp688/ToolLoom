@@ -131,7 +131,8 @@ server defaults. The browser also remembers your recent workspace and model.
   changes, with a preview of the files that will change.
 - Sessions that a subagent server is running (for Codex or Claude Code) show up live
   too, read-only until they finish.
-- An inspector with the session's changes and the git working tree, a file explorer,
+- An inspector with the session's changes and the git working tree, a file explorer
+  (tool caches such as `__pycache__` and `.pytest_cache` are hidden),
   context-window usage, and the connected MCP servers, skills and toolbox.
 - `Ctrl/⌘ K` command palette, `/` commands, `@file` mentions, drag-and-drop
   attachments (attached images go straight to the model, and images the agent looks

@@ -161,6 +161,11 @@ limit). Images reach it four ways:
 - **You** can attach images: in the web UI with the paperclip or by dropping files,
   or with `toolloom -p "..." -i screenshot.png` in the terminal.
 
+Every image is typed by its bytes, never by its file extension or the type an MCP
+server claims: a `.png` that isn't really an image is refused when you attach it, and
+an MCP image whose data isn't PNG, JPEG, GIF or WebP is dropped with a note. (Sent
+with the wrong type, the provider would reject it on every later turn of the session.)
+
 Images are saved in the session transcript and count toward the context window
 (about 1,600 tokens each). Old ones are pruned along with old tool output. The model
 you pick has to accept images: if it doesn't, the provider returns an error and the

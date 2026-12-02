@@ -99,6 +99,9 @@ the backend, a request goes to:
 - In the terminal, `/backend` lists the backends and `/backend <name>` moves the
   session there: the same model if that backend lists it, else its `default_model`;
   without one it keeps the model id and warns that the backend doesn't list it.
+  `/model <id>` gives the same warning for an id its backend doesn't list (a typo, say),
+  as does the web UI's model switch. It only warns: some backends serve ids they don't
+  list, and a backend that lists no models is never second-guessed.
   `/models [backend]` lists the models per backend. Each turn ends with a dim
   `· via <backend> · <model>` line (on stderr, so `-p` output stays clean).
 - In the web UI the model pill carries a backend badge, the model picker has a tab
@@ -205,6 +208,8 @@ In code mode the agent can loop, filter and combine results in one Python cell, 
 the tool descriptions cost far fewer tokens.
 
 The web UI's MCP settings edit the global server list in `~/.toolloom/config.json`.
+A config with a wrong value (an unknown `mode`, a `timeout` that isn't a number) is
+refused with a 422 and is not saved.
 A project can override or disable a global server by name in its own
 `.toolloom/config.json`. Global edits reach open sessions that inherit that server.
 Project-only servers start when a session opens in that project. The name

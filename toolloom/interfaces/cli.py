@@ -343,6 +343,9 @@ class CLI:
             if arg:
                 self.model = arg
                 live.set_model(arg)
+                warning = await rt.gateway.unlisted(arg)
+                if warning:
+                    print(_c(YELLOW, warning))
             backend = rt.gateway.backend(live.agent.model)
             print(f"model: {live.agent.model}" + _c(DIM, f"  (backend: {backend})"))
         elif cmd == "effort":

@@ -502,6 +502,7 @@ class App {
       this.session.backend = res.backend;
       const info = await get(`/api/sessions/${this.session.id}`).catch(() => null);  // the switch itself worked
       if (info) Object.assign(this.session, { context_window: info.context_window, efforts: info.efforts, effective_effort: info.effective_effort });
+      if (res.warning) { this.paintTopbar(); return toast(res.warning, "warn"); }
     } else this.draft.model = id;
     this.paintTopbar();
     toast(`Model: ${modelName(id, this.models)} · via ${backendLabel(backendOf(id))}`);

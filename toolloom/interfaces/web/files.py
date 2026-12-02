@@ -13,6 +13,8 @@ SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache",
     ".ruff_cache", "dist", "build", ".next", ".cache", ".idea", ".tox", "target", "outputs",
 }
+# Hidden in the file tree: tool caches nobody browses (.venv, node_modules stay visible).
+HIDDEN = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".DS_Store"}
 MAX_PREVIEW = 400_000
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"}
 
@@ -64,7 +66,7 @@ def list_files(root: Path, rel: str = "") -> list[dict[str, Any]]:
     folder = inside(root, rel)
     out = []
     for entry in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-        if entry.name in (".git",):
+        if entry.name in HIDDEN:
             continue
         try:
             size = entry.stat().st_size if entry.is_file() else None

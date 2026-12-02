@@ -435,7 +435,9 @@ started by Codex, has no buffer here. The UI shows it as running, re-reads it ev
 two seconds until the run ends, and gets a 409 if it tries to send, steer, delete or change
 it (see [Runtime and sessions](#runtime-and-sessions)). The frontend in `static/` is plain ES modules with no
 build step. `/api/models` returns `backend:model` ids, and the UI stores model
-preferences in that form. `GET /api/sessions/{id}/turns` lists the messages a rewind
+preferences in that form. `POST …/model` sets the model and answers with a `warning`
+(else `null`) when its backend lists models but not that one; it still switches,
+since some backends serve ids they don't list. `GET /api/sessions/{id}/turns` lists the messages a rewind
 can go back to, and `POST …/rewind` (`turn`, `conversation`, `files`), `…/undo` and
 `…/redo` call the [`AgentSession` methods](#undo-and-rewind). Each takes `preview` and
 `expect`, and answers 409 while the session or its workspace is busy and 422 when

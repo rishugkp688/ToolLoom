@@ -105,11 +105,19 @@ class Image:
 
     @classmethod
     def from_file(cls, path: str | Path) -> Image:
+        """Typed by content, never by extension: a provider rejects an image whose bytes
+        don't match its type, and the transcript would replay it on every later turn."""
         path = Path(path)
-        media_type = IMAGE_TYPES.get(path.suffix.lower())
-        if media_type is None:
-            raise ValueError(f"{path.name} is not a PNG, JPEG, GIF or WebP image")
-        return cls.from_bytes(path.read_bytes(), media_type)
+        if path.stat().st_size > MAX_IMAGE_BYTES * 4:  # don't load a huge file to refuse it
+            raise ValueError(f"{path.name} is too large for an image")
+        raw = path.read_bytes()
+        if sniff_image(raw) is None:
+            named = " is named like an image but" if path.suffix.lower() in IMAGE_TYPES else ""
+            raise ValueError(f"{path.name}{named} is not a PNG, JPEG, GIF or WebP image")
+        try:
+            return cls.from_bytes(raw)
+        except ValueError as exc:
+            raise ValueError(f"{path.name}: {exc}") from None
 
     @property
     def size(self) -> int:

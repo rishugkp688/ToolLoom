@@ -314,3 +314,29 @@ def test_web_models_refresh_refetches(make_runtime):
         assert client.get("/api/models", params={"refresh": "true"}).json() == first
         assert len(calls) == 2
         assert set(first[0]) >= {"id", "provider", "label", "context_window"}
+
+
+def test_web_model_warns_about_an_unlisted_model(make_runtime, workspace):
+    rt = make_runtime([])
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
+        sid = client.post("/api/sessions", json={"workspace": str(workspace)}).json()["id"]
+        res = client.post(f"/api/sessions/{sid}/model", json={"model": "nope:nope"}).json()
+        assert "doesn't list the model 'nope:nope'" in res["warning"]
+        assert client.post(f"/api/sessions/{sid}/model", json={"model": "fake"}).json()["warning"] is None
+
+
+def test_web_mcp_rejects_an_invalid_mode_without_saving_it(make_runtime):
+    rt = make_runtime([], servers=[])
+    with TestClient(create_app(runtime=rt), base_url="http://localhost") as client:
+        res = client.post("/api/mcp", json={"name": "x", "config": {"command": "x", "mode": "weird"}})
+        assert res.status_code == 422 and "mode" in res.json()["detail"]
+        assert client.get("/api/mcp").json() == []
+    assert not (rt.config.home / "config.json").exists()
+
+
+def test_file_tree_hides_tool_caches(workspace):
+    from toolloom.interfaces.web.files import list_files
+
+    for name in ("__pycache__", ".pytest_cache", ".ruff_cache", ".git", ".venv", "src"):
+        (workspace / name).mkdir()
+    assert [e["name"] for e in list_files(workspace)] == [".venv", "src"]

@@ -112,7 +112,8 @@ another process is running opens read-only: `info()["external"]` is true, and `r
 `compact()` raise `toolloom.core.session.SessionBusy` until that turn ends.
 
 Images are `toolloom.llm.types.Image` objects; `Image.from_file(path)` loads one for
-`run()`. Events carry images as `{"media_type", "data"}` dicts with base64 data.
+`run()`, typed by its contents (it raises `ValueError` for a file that isn't a PNG,
+JPEG, GIF or WebP image, whatever its name). Events carry images as `{"media_type", "data"}` dicts with base64 data.
 
 If your interface needs something that isn't in the events, add it to the core, not
 to the interface.
